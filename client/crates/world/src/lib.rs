@@ -806,6 +806,7 @@ impl World {
             | ServerMsg::Shot(_)
             | ServerMsg::Flying(_)
             | ServerMsg::Clip(_)
+            | ServerMsg::Book(_)
             | ServerMsg::BlueprintInfo(_)
             | ServerMsg::BlueprintOk(_)
             | ServerMsg::PlannerInfo(_)

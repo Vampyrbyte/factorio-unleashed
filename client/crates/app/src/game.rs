@@ -12,8 +12,8 @@ use unleashed_assets::{
     BeltShape, CapsuleLook, GraphicsDb, InserterArm, ModuleLook, RenderLayer, SmokeSource, fluid, pose,
 };
 use unleashed_protocol::{
-    BeltSimMsg, Clip, ClipEntity, Command, Connection, EntityRecord, FIXED_ONE, FloorItem, Flying, GunSlot, Guns,
-    HeldStack, ItemId, NetEvent, Role, ServerMsg, Shot, Target,
+    BeltSimMsg, BookPart, Clip, ClipEntity, Command, Connection, EntityRecord, FIXED_ONE, FloorItem, Flying, GunSlot,
+    Guns, HeldStack, ItemId, NetEvent, Role, ServerMsg, Shot, Target,
 };
 use unleashed_render::{
     BoxInstance, Lighting, Renderer, SPRITE_DISPLAY, SPRITE_GHOST, SPRITE_LIGHT, SPRITE_SHADOW, SpriteInstance,
@@ -229,7 +229,12 @@ pub struct Game {
     pub blueprint_oks: Vec<unleashed_protocol::BlueprintOk>,
     /// The planner window's contents (`plw`) as they came: the answer to the last `pl_open` or `pl_set`.
     pub planner_info: Option<Box<unleashed_protocol::PlannerInfo>>,
-    /// Set when the blueprint window must go without a command: the character died or a new session began.
+    /// The book window's contents (`bkw`), joined from their parts, as they came: the answer to the last book command.
+    #[allow(dead_code)] // Read by the book window (BK2a), which is not wired yet.
+    pub book_info: Option<Box<unleashed_protocol::BookPart>>,
+    /// The parts of a book window's answer still arriving (see `BookGather`).
+    pub book_gather: BookGather,
+    /// Set when the blueprint window must go without a command: the character died or a new session began. must go without a command: the character died or a new session began.
     pub blueprint_gone: bool,
     /// A click of the character window waiting for the bridge's `slots` (see `hand::Pending`).
     pub hand_pending: Option<crate::hand::Pending>,
@@ -372,6 +377,8 @@ impl Game {
             blueprint_info: None,
             blueprint_oks: Vec::new(),
             planner_info: None,
+            book_info: None,
+            book_gather: BookGather::default(),
             blueprint_gone: false,
             hand_pending: None,
             screen_events: Vec::new(),
@@ -575,6 +582,8 @@ impl Game {
                                 self.blueprint_info = None;
                                 self.blueprint_oks.clear();
                                 self.planner_info = None;
+                                self.book_info = None;
+                                self.book_gather = BookGather::default();
                             } else {
                                 self.area.cancel_drag();
                                 self.area.pasting = None;
@@ -642,6 +651,19 @@ impl Game {
                         ServerMsg::PlannerInfo(info) => {
                             log::debug!("plw: slot {} request {} missing {}", info.slot, info.q, info.missing);
                             self.planner_info = Some(info.clone());
+                        }
+                        ServerMsg::Book(part) => {
+                            log::debug!(
+                                "bkw: slot {} request {} part {} of {} missing {}",
+                                part.slot,
+                                part.q,
+                                part.part,
+                                part.parts,
+                                part.missing
+                            );
+                            if let Some(whole) = self.book_gather.add((**part).clone()) {
+                                self.book_info = Some(Box::new(whole));
+                            }
                         }
                         ServerMsg::PoleWires { id, x, y, units } => {
                             // Only the answer to the last question counts, and it is for that question's item.
@@ -1340,6 +1362,13 @@ impl Game {
         building_of(self.graphics.as_ref())?.planners.get(item.name()).copied()
     }
 
+    /// The item of a planner kind by `BuildDb::planners`: the one with the smallest name, when more than one has the
+    /// kind. None without build data.
+    pub fn planner_item(&self, kind: PlannerKind) -> Option<ItemId> {
+        let planners = &building_of(self.graphics.as_ref())?.planners;
+        planners.iter().filter(|(_, k)| **k == kind).map(|(name, _)| name).min().map(|name| ItemId::new(name, "normal"))
+    }
+
     /// Drops a waiting window click whose `slots` did not come in time (see `hand::expire_pending`).
     pub fn expire_hand_pending(&mut self, now: std::time::Instant) {
         crate::hand::expire_pending(&mut self.hand_pending, now);
@@ -1814,7 +1843,7 @@ impl Game {
             [centre.x - half_extent.x, centre.y - half_extent.y, centre.x + half_extent.x, centre.y + half_extent.y];
         let picture = match drag.tool {
             Tool::Copy | Tool::Cut | Tool::Blueprint => BoxKind::Copy,
-            Tool::Deconstruct | Tool::Upgrade => BoxKind::NotAllowed,
+            Tool::Deconstruct | Tool::Upgrade | Tool::Book => BoxKind::NotAllowed,
         };
         // A planner from a slot may have its own filters or mappings, which the client doesn't know: no boxes for it.
         if !area::draws_boxes(drag.tool, self.area.slot) {
@@ -4694,13 +4723,58 @@ fn quality_step(held: &ItemId, main: &[Slot], rank: impl Fn(&str) -> Option<(u32
     options.iter().find(|(_, q, _)| *q == quality).map(|(i, _, _)| *i)
 }
 
+/// A book window's answer (`bkw`) as its parts come. Part 1 begins anew, and a part out of order drops what was
+/// gathered, as a copy's parts are gathered in `AreaHand`. The parts' pages are joined in order.
+#[derive(Debug, Default)]
+pub struct BookGather {
+    gathering: Option<Gathering>,
+}
+
+/// The answer so far: the first part with the pages of the parts after it, the number of the next part expected and
+/// how many parts there are.
+#[derive(Debug)]
+struct Gathering {
+    book: BookPart,
+    next: u32,
+    of: u32,
+}
+
+impl BookGather {
+    /// Adds one part. Returns the whole answer when this part completes it. A part of another book or question
+    /// (another `q` or `slot` than the first part's) or out of order drops what was gathered.
+    pub fn add(&mut self, part: BookPart) -> Option<BookPart> {
+        let no = part.part.max(1);
+        if no == 1 {
+            let of = part.parts.max(1);
+            if of == 1 {
+                self.gathering = None;
+                return Some(part);
+            }
+            self.gathering = Some(Gathering { book: part, next: 2, of });
+            return None;
+        }
+        // Taken out first, so that a part that doesn't fit drops the gathering.
+        let mut g = self.gathering.take()?;
+        if g.next != no || part.q != g.book.q || part.slot != g.book.slot {
+            return None;
+        }
+        g.book.pages.extend(part.pages);
+        if no == g.of {
+            return Some(g.book);
+        }
+        g.next += 1;
+        self.gathering = Some(g);
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
     use unleashed_assets::{Layer, LayerKind, SpriteRect};
     use unleashed_world::{Chunk, Entity, Mover, TILES_PER_CHUNK, TileProto};
 
-    use unleashed_protocol::ItemId;
+    use unleashed_protocol::{BookPage, ItemId};
 
     use super::*;
     use crate::joints::{E, N, W};
@@ -6339,5 +6413,52 @@ mod tests {
             ],
             "the mineable laid tile and the ghost, not the water"
         );
+    }
+
+    /// One part of a book's answer: its question `q`, slot, part number `p` of `n`, and its pages (places from `first`).
+    fn book_part(p: u32, n: u32, first: u32, pages: u32) -> BookPart {
+        let pages = (first..first + pages)
+            .map(|place| BookPage { place, item: "iron-chest".into(), ..BookPage::default() })
+            .collect();
+        BookPart { q: 7, slot: 2, part: p, parts: n, pages, ..BookPart::default() }
+    }
+
+    #[test]
+    fn a_book_answer_in_one_part_is_whole_at_once() {
+        let mut gather = BookGather::default();
+        let whole = gather.add(book_part(1, 1, 1, 2)).expect("one part is the whole");
+        assert_eq!(whole.pages.len(), 2);
+    }
+
+    #[test]
+    fn a_book_answer_in_parts_is_joined_in_order_and_only_when_complete() {
+        let mut gather = BookGather::default();
+        assert!(gather.add(book_part(1, 3, 1, 2)).is_none());
+        assert!(gather.add(book_part(2, 3, 10, 1)).is_none());
+        let whole = gather.add(book_part(3, 3, 20, 2)).expect("the third part completes it");
+        let places: Vec<u32> = whole.pages.iter().map(|p| p.place).collect();
+        assert_eq!(places, vec![1, 2, 10, 20, 21]);
+        assert!(gather.gathering.is_none(), "nothing is kept after the whole answer");
+    }
+
+    #[test]
+    fn a_book_part_out_of_order_drops_what_was_gathered() {
+        let mut gather = BookGather::default();
+        assert!(gather.add(book_part(1, 3, 1, 1)).is_none());
+        assert!(gather.add(book_part(3, 3, 20, 1)).is_none(), "part 2 is missing");
+        assert!(gather.add(book_part(2, 3, 10, 1)).is_none(), "what was gathered is gone");
+        assert!(gather.add(book_part(3, 3, 20, 1)).is_none());
+    }
+
+    #[test]
+    fn a_new_first_part_begins_anew_and_another_question_drops_the_gathering() {
+        let mut gather = BookGather::default();
+        assert!(gather.add(book_part(1, 2, 1, 1)).is_none());
+        assert!(gather.add(book_part(1, 2, 5, 1)).is_none(), "a new first part begins again");
+        let whole = gather.add(book_part(2, 2, 9, 1)).expect("the second part of the new answer");
+        assert_eq!(whole.pages.iter().map(|p| p.place).collect::<Vec<_>>(), vec![5, 9]);
+        assert!(gather.add(book_part(1, 2, 1, 1)).is_none());
+        let other = BookPart { q: 8, ..book_part(2, 2, 9, 1) };
+        assert!(gather.add(other).is_none(), "another question's part drops it");
     }
 }

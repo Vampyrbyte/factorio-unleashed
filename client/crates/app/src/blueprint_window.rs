@@ -408,6 +408,8 @@ pub struct Open {
     /// Whether the blueprint's things sit on rails (every second tile): ticking the grid then takes its odd steps and
     /// sizes (see `toggle_grid`). Set when the window opens; false until then.
     pub rails: bool,
+    /// The page's path in a book (see `Command::BookOpen`): empty for the blueprint in `slot` itself.
+    pub path: Vec<u32>,
     pieces: Vec<Piece>,
 }
 
@@ -460,6 +462,7 @@ impl Open {
             things: Vec::new(),
             grid,
             rails: false,
+            path: Vec::new(),
             pieces,
             info,
             clip,
@@ -786,7 +789,7 @@ impl Open {
     /// the save is on its way, so nothing is thrown away.
     pub fn close(&self) -> Outcome {
         if !self.waiting && self.is_new() {
-            Outcome::Close(Some(Command::BlueprintDelete { slot: -1 }))
+            Outcome::Close(Some(Command::BlueprintDelete { slot: -1, path: Vec::new() }))
         } else {
             Outcome::Close(None)
         }
@@ -838,7 +841,9 @@ impl Open {
         match button {
             Button::Copy => Outcome::Close(Some(self.command(true))),
             Button::NewContents => Outcome::NewContents(self.command(false)),
-            Button::Delete => Outcome::Close(Some(Command::BlueprintDelete { slot: self.slot })),
+            Button::Delete => {
+                Outcome::Close(Some(Command::BlueprintDelete { slot: self.slot, path: self.path.clone() }))
+            }
             Button::Upgrade | Button::Parametrise | Button::Export => Outcome::Nothing,
         }
     }
@@ -1298,7 +1303,7 @@ impl Open {
 
     /// The save command for the window's state: a copy (`copy`) or the save itself.
     fn command(&self, copy: bool) -> Command {
-        Command::BlueprintSave { q: self.info.q, slot: self.slot, copy, state: self.current() }
+        Command::BlueprintSave { q: self.info.q, slot: self.slot, path: self.path.clone(), copy, state: self.current() }
     }
 
     /// Whether a piece is taken out: its number is in the list of its kind (a module, its entity's).
@@ -2332,7 +2337,7 @@ mod tests {
     }
 
     fn save(q: u32, slot: i32, copy: bool, state: BlueprintState) -> Command {
-        Command::BlueprintSave { q, slot, copy, state }
+        Command::BlueprintSave { q, slot, path: Vec::new(), copy, state }
     }
 
     #[test]
@@ -2615,7 +2620,10 @@ mod tests {
 
     #[test]
     fn delete_closes_at_once_and_keeps_the_slot() {
-        assert_eq!(open().button(Button::Delete), Outcome::Close(Some(Command::BlueprintDelete { slot: 3 })));
+        assert_eq!(
+            open().button(Button::Delete),
+            Outcome::Close(Some(Command::BlueprintDelete { slot: 3, path: Vec::new() }))
+        );
         assert_eq!(open().button(Button::Export), Outcome::Nothing);
     }
 
@@ -2652,7 +2660,7 @@ mod tests {
         let mut open = open();
         assert_eq!(open.escape(), Outcome::Close(None));
         let mut new = open_new_without_icon();
-        assert_eq!(new.escape(), Outcome::Close(Some(Command::BlueprintDelete { slot: -1 })));
+        assert_eq!(new.escape(), Outcome::Close(Some(Command::BlueprintDelete { slot: -1, path: Vec::new() })));
     }
 
     #[test]
@@ -2713,7 +2721,7 @@ mod tests {
     fn closing_a_new_one_throws_it_away_before_and_not_during_the_waiting() {
         let mut open = open_new_without_icon();
         open.set_icon(1, Some(icon(1, "item", "gear")));
-        assert_eq!(open.close(), Outcome::Close(Some(Command::BlueprintDelete { slot: -1 })));
+        assert_eq!(open.close(), Outcome::Close(Some(Command::BlueprintDelete { slot: -1, path: Vec::new() })));
         assert!(matches!(open.confirm(false), Outcome::Send(_)));
         assert_eq!(open.close(), Outcome::Close(None), "the save is on its way");
     }

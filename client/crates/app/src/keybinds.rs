@@ -37,6 +37,11 @@ pub enum Control {
     CycleQualityUp,
     /// Take the next lower quality of the held item (Alt + wheel down by default).
     CycleQualityDown,
+    /// Make the next page of the book in the hand active (Shift + wheel down by default). Without a book in the hand
+    /// the wheel zooms as before.
+    CycleBlueprintForwards,
+    /// Make the page before the active one of the book in the hand active (Shift + wheel up by default).
+    CycleBlueprintBackwards,
     /// Put the held stack into the entity (Ctrl + left click by default).
     FastTransfer,
     /// The same with half the stack (Ctrl + right click by default).
@@ -107,7 +112,7 @@ const QUICK_BAR_NAMES: [&str; 10] = [
 
 impl Control {
     /// Every control the client uses, in the order of `DEFAULTS`.
-    pub const ALL: [Control; 54] = [
+    pub const ALL: [Control; 56] = [
         Control::MoveUp,
         Control::MoveDown,
         Control::MoveLeft,
@@ -128,6 +133,8 @@ impl Control {
         Control::FlipVertical,
         Control::CycleQualityUp,
         Control::CycleQualityDown,
+        Control::CycleBlueprintForwards,
+        Control::CycleBlueprintBackwards,
         Control::FastTransfer,
         Control::FastSplit,
         Control::DropCursor,
@@ -187,6 +194,8 @@ impl Control {
             Control::FlipVertical => "flip-vertical",
             Control::CycleQualityUp => "cycle-quality-up",
             Control::CycleQualityDown => "cycle-quality-down",
+            Control::CycleBlueprintForwards => "cycle-blueprint-forwards",
+            Control::CycleBlueprintBackwards => "cycle-blueprint-backwards",
             Control::FastTransfer => "fast-entity-transfer",
             Control::FastSplit => "fast-entity-split",
             Control::DropCursor => "drop-cursor",
@@ -430,7 +439,7 @@ fn parse_key(name: &str) -> Option<KeyCode> {
 
 /// Factorio 2.1's default for each control, as `config.ini` writes it: (name, main, alternative).
 /// An empty alternative means none.
-const DEFAULTS: [(&str, &str, &str); 54] = [
+const DEFAULTS: [(&str, &str, &str); 56] = [
     ("move-up", "W", ""),
     ("move-down", "S", ""),
     ("move-left", "A", ""),
@@ -451,6 +460,8 @@ const DEFAULTS: [(&str, &str, &str); 54] = [
     ("flip-vertical", "V", ""),
     ("cycle-quality-up", "ALT + mouse-wheel-up", ""),
     ("cycle-quality-down", "ALT + mouse-wheel-down", ""),
+    ("cycle-blueprint-forwards", "SHIFT + mouse-wheel-down", ""),
+    ("cycle-blueprint-backwards", "SHIFT + mouse-wheel-up", ""),
     ("fast-entity-transfer", "CONTROL + mouse-button-1", ""),
     ("fast-entity-split", "CONTROL + mouse-button-2", ""),
     ("drop-cursor", "Z", ""),
@@ -916,6 +927,16 @@ mod tests {
         assert_eq!(kb.bindings(Control::Upgrade), &[Binding { mods: alt, input: key(KeyCode::KeyU) }]);
         assert_eq!(Control::from_name("give-blueprint"), Some(Control::Blueprint));
         assert_eq!(Control::from_name("give-upgrade-planner"), Some(Control::Upgrade));
+    }
+
+    #[test]
+    fn shift_and_the_wheel_turn_a_book_s_pages_by_default() {
+        let kb = Keybinds::parse("");
+        let shift = Mods { shift: true, ..Mods::default() };
+        assert_eq!(kb.bindings(Control::CycleBlueprintForwards), &[Binding { mods: shift, input: Input::WheelDown }]);
+        assert_eq!(kb.bindings(Control::CycleBlueprintBackwards), &[Binding { mods: shift, input: Input::WheelUp }]);
+        assert_eq!(Control::from_name("cycle-blueprint-forwards"), Some(Control::CycleBlueprintForwards));
+        assert_eq!(Control::from_name("cycle-blueprint-backwards"), Some(Control::CycleBlueprintBackwards));
     }
 
     #[test]

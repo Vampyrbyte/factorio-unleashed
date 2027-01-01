@@ -471,8 +471,10 @@ pub enum Command {
         slot: i32,
     },
     /// The hand lets go of the library stack (`bp_put`): a kept blueprint goes to the main inventory, else it is
-    /// cleared.
-    BlueprintPut,
+    /// cleared. With `to`, a kept one goes into that main slot instead when it is empty.
+    BlueprintPut {
+        to: Option<u32>,
+    },
     /// Copy `area` into a new blueprint in the library stack (`copy` with `bp`, `to` -1 and `new`), kept in the
     /// inventory later when `keep`. `area` as for `Copy`.
     BlueprintNew {
@@ -498,39 +500,93 @@ pub enum Command {
     },
     /// Ask for the blueprint in `slot` (main slot, or -1 the library stack) and its window's contents (`bp_open`):
     /// answered with `bpw` (see [`BlueprintInfo`](crate::BlueprintInfo)), then with its copy. `q` is the request's
-    /// number, echoed back.
+    /// number, echoed back. `path` names a page of a book (see [`Command::BookOpen`]); empty for the stack itself.
     BlueprintOpen {
         q: u32,
         slot: i32,
+        path: Vec<u32>,
     },
     /// Write the blueprint window's state into the blueprint in `slot` (`bp_save`). `copy`: the copy button, which puts
-    /// the copy in the library stack and keeps the blueprint in `slot` (`to` -1). See [`BlueprintState`].
+    /// the copy in the library stack and keeps the blueprint in `slot` (`to` -1). See [`BlueprintState`]. `path` as
+    /// for `BlueprintOpen`.
     BlueprintSave {
         q: u32,
         slot: i32,
+        path: Vec<u32>,
         copy: bool,
         state: BlueprintState,
     },
-    /// Destroy the blueprint, book or planner in `slot` (`bp_del`), without asking.
+    /// Destroy the blueprint, book or planner in `slot` (`bp_del`), without asking. `path` as for `BlueprintOpen`.
     BlueprintDelete {
         slot: i32,
+        path: Vec<u32>,
     },
     /// Ask for the deconstruction or upgrade planner in `slot` (main slot, or -1 the library stack) and its window's
-    /// contents (`pl_open`): answered with `plw` (see [`PlannerInfo`](crate::PlannerInfo)). `q` is echoed back.
+    /// contents (`pl_open`): answered with `plw` (see [`PlannerInfo`](crate::PlannerInfo)). `q` is echoed back. `path`
+    /// as for `BlueprintOpen`.
     PlannerOpen {
         q: u32,
         slot: i32,
+        path: Vec<u32>,
     },
     /// The planner window's copy button for the planner in main slot `slot` (`pl_copy`): a copy goes to the hand.
+    /// `path` as for `BlueprintOpen`.
     PlannerCopy {
         q: u32,
         slot: i32,
+        path: Vec<u32>,
     },
-    /// Change one setting of the planner in `slot` (`pl_set`). Answered with `plw`, also when it is refused.
+    /// Change one setting of the planner in `slot` (`pl_set`). Answered with `plw`, also when it is refused. `path` as
+    /// for `BlueprintOpen`.
     PlannerSet {
         q: u32,
         slot: i32,
+        path: Vec<u32>,
         change: PlannerChange,
+    },
+    /// Ask for the book in `slot` at `path` and its window's pages (`bk_open`): answered with `bkw`
+    /// (see [`BookPart`]). `path` names the page of the book to open: its places down from the main slot `slot`, the
+    /// last one being the book. Empty for the book in `slot` itself.
+    BookOpen {
+        q: u32,
+        slot: i32,
+        path: Vec<u32>,
+    },
+    /// The book's name, description and icons (`bk_label`), all or nothing, answered with `bkw`. `name` and `text`
+    /// are empty when none, as for a planner's label.
+    BookLabel {
+        q: u32,
+        slot: i32,
+        path: Vec<u32>,
+        name: String,
+        text: String,
+        icons: Vec<BlueprintIcon>,
+    },
+    /// The book's active page moves on by `step` places (`bk_page`, 1 or -1): over the empty places and round the
+    /// ends. Answered with `bkw` when `q` is set, else as `bp_look` is for `slot`.
+    BookPage {
+        q: Option<u32>,
+        slot: i32,
+        path: Vec<u32>,
+        step: i32,
+    },
+    /// Takes the page at `path` out of its book (`bk_take`): into the hand, the main inventory, or every page of its
+    /// item into the main inventory. Answered with `bp_ok` and `bp_look` for -1 (`how` `Hand`), and with `bkw` for the
+    /// book.
+    BookTake {
+        q: u32,
+        slot: i32,
+        path: Vec<u32>,
+        how: BookTake,
+    },
+    /// Puts the stack `from` (a main slot, or -1 the library stack) into place `place` of the book (`bk_put`), answered
+    /// with `bkw` for the book.
+    BookPut {
+        q: u32,
+        slot: i32,
+        path: Vec<u32>,
+        place: u32,
+        from: i32,
     },
     /// Copy `area` into the blueprint in main slot `slot`, which the window's "new contents" fills (`copy` with `bp`
     /// and `to`). `area` as for `Copy`.
@@ -538,6 +594,17 @@ pub enum Command {
         slot: i32,
         area: [f64; 4],
     },
+}
+
+/// Where a page taken out of a book goes (`bk_take`'s `k`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BookTake {
+    /// Into the hand: the library stack, kept (`k` 0).
+    Hand,
+    /// Into the main inventory (`k` 1).
+    One,
+    /// Every page of the same item into the main inventory, until it is full (`k` 2).
+    All,
 }
 
 /// The blueprint window's state to write (`bp_save`): the name and description (empty when none), the icons, the grid
@@ -1012,7 +1079,7 @@ impl Session {
             | Command::Paste { .. }
             | Command::Decon { .. }
             | Command::BlueprintLook { .. }
-            | Command::BlueprintPut
+            | Command::BlueprintPut { .. }
             | Command::BlueprintNew { .. }
             | Command::BlueprintPlace { .. }
             | Command::Upgrade { .. }
@@ -1022,6 +1089,11 @@ impl Session {
             | Command::PlannerOpen { .. }
             | Command::PlannerCopy { .. }
             | Command::PlannerSet { .. }
+            | Command::BookOpen { .. }
+            | Command::BookLabel { .. }
+            | Command::BookPage { .. }
+            | Command::BookTake { .. }
+            | Command::BookPut { .. }
             | Command::BlueprintInto { .. }) => command_json(&c),
         };
         if self.welcomed {
@@ -1287,6 +1359,14 @@ fn blueprint_save_json(q: u32, slot: i32, copy: bool, state: &BlueprintState) ->
     m
 }
 
+/// Adds a page's path (`pt`) to a command, when it names one: an empty path is not sent.
+fn with_path(mut m: Value, path: &[u32]) -> Value {
+    if !path.is_empty() {
+        m["pt"] = json!(path);
+    }
+    m
+}
+
 fn command_json(c: &Command) -> Vec<Value> {
     let target = |t: &Target| json!({"u": t.unit, "p": t.proto, "x": t.x, "y": t.y});
     let fixed = |v: f64| (v * FIXED_ONE).round() as i64;
@@ -1441,7 +1521,13 @@ fn command_json(c: &Command) -> Vec<Value> {
             json!({"t": "decon", "i": slot, "x1": x1, "y1": y1, "x2": x2, "y2": y2, "cancel": u8::from(*cancel)})
         }
         Command::BlueprintLook { slot } => json!({"t": "bp_look", "i": slot}),
-        Command::BlueprintPut => json!({"t": "bp_put"}),
+        Command::BlueprintPut { to } => {
+            let mut m = json!({"t": "bp_put"});
+            if let Some(to) = to {
+                m["to"] = json!(to);
+            }
+            m
+        }
         Command::BlueprintNew { area, keep } => {
             let [x1, y1, x2, y2] = fixed_area(*area);
             let mut m =
@@ -1468,12 +1554,44 @@ fn command_json(c: &Command) -> Vec<Value> {
             }
             m
         }
-        Command::BlueprintOpen { q, slot } => json!({"t": "bp_open", "q": q, "i": slot}),
-        Command::BlueprintSave { q, slot, copy, state } => blueprint_save_json(*q, *slot, *copy, state),
-        Command::BlueprintDelete { slot } => json!({"t": "bp_del", "i": slot}),
-        Command::PlannerOpen { q, slot } => json!({"t": "pl_open", "q": q, "i": slot}),
-        Command::PlannerCopy { q, slot } => json!({"t": "pl_copy", "q": q, "i": slot}),
-        Command::PlannerSet { q, slot, change } => planner_set_json(*q, *slot, change),
+        Command::BlueprintOpen { q, slot, path } => with_path(json!({"t": "bp_open", "q": q, "i": slot}), path),
+        Command::BlueprintSave { q, slot, path, copy, state } => {
+            with_path(blueprint_save_json(*q, *slot, *copy, state), path)
+        }
+        Command::BlueprintDelete { slot, path } => with_path(json!({"t": "bp_del", "i": slot}), path),
+        Command::PlannerOpen { q, slot, path } => with_path(json!({"t": "pl_open", "q": q, "i": slot}), path),
+        Command::PlannerCopy { q, slot, path } => with_path(json!({"t": "pl_copy", "q": q, "i": slot}), path),
+        Command::PlannerSet { q, slot, path, change } => with_path(planner_set_json(*q, *slot, change), path),
+        Command::BookOpen { q, slot, path } => with_path(json!({"t": "bk_open", "q": q, "i": slot}), path),
+        Command::BookLabel { q, slot, path, name, text, icons } => {
+            let mut m = json!({"t": "bk_label", "q": q, "i": slot});
+            if !name.is_empty() {
+                m["name"] = json!(name);
+            }
+            if !text.is_empty() {
+                m["text"] = json!(text);
+            }
+            m["ic"] = json!(icon_rows(icons));
+            with_path(m, path)
+        }
+        Command::BookPage { q, slot, path, step } => {
+            let mut m = json!({"t": "bk_page", "i": slot, "d": step});
+            if let Some(q) = q {
+                m["q"] = json!(q);
+            }
+            with_path(m, path)
+        }
+        Command::BookTake { q, slot, path, how } => {
+            let k = match how {
+                BookTake::Hand => 0,
+                BookTake::One => 1,
+                BookTake::All => 2,
+            };
+            with_path(json!({"t": "bk_take", "q": q, "i": slot, "k": k}), path)
+        }
+        Command::BookPut { q, slot, path, place, from } => {
+            with_path(json!({"t": "bk_put", "q": q, "i": slot, "n": place, "s": from}), path)
+        }
         Command::BlueprintInto { slot, area } => {
             let [x1, y1, x2, y2] = fixed_area(*area);
             json!({"t": "copy", "x1": x1, "y1": y1, "x2": x2, "y2": y2, "cut": 0, "bp": 1, "to": slot})
@@ -1810,7 +1928,7 @@ mod tests {
     fn the_blueprint_commands_say_their_slots_and_areas() {
         assert_eq!(command_json(&Command::BlueprintLook { slot: 3 }), [json!({"t": "bp_look", "i": 3})]);
         assert_eq!(command_json(&Command::BlueprintLook { slot: -1 }), [json!({"t": "bp_look", "i": -1})]);
-        assert_eq!(command_json(&Command::BlueprintPut), [json!({"t": "bp_put"})]);
+        assert_eq!(command_json(&Command::BlueprintPut { to: None }), [json!({"t": "bp_put"})]);
         let new = Command::BlueprintNew { area: [1.0, 2.0, 3.0, 4.0], keep: false };
         assert_eq!(
             command_json(&new),
@@ -1856,8 +1974,14 @@ mod tests {
 
     #[test]
     fn the_blueprint_window_says_its_slots_and_the_copy_into_a_slot() {
-        assert_eq!(command_json(&Command::BlueprintOpen { q: 4, slot: 2 }), [json!({"t": "bp_open", "q": 4, "i": 2})]);
-        assert_eq!(command_json(&Command::BlueprintDelete { slot: -1 }), [json!({"t": "bp_del", "i": -1})]);
+        assert_eq!(
+            command_json(&Command::BlueprintOpen { q: 4, slot: 2, path: vec![] }),
+            [json!({"t": "bp_open", "q": 4, "i": 2})]
+        );
+        assert_eq!(
+            command_json(&Command::BlueprintDelete { slot: -1, path: vec![] }),
+            [json!({"t": "bp_del", "i": -1})]
+        );
         let into = Command::BlueprintInto { slot: 5, area: [1.0, 2.0, 3.0, 4.0] };
         assert_eq!(
             command_json(&into),
@@ -1869,7 +1993,7 @@ mod tests {
     fn a_save_says_its_name_and_icons_and_leaves_out_what_is_empty() {
         let icon = BlueprintIcon { index: 1, kind: "item".into(), name: "iron-plate".into(), quality: "normal".into() };
         let state = BlueprintState { name: "Mine".into(), icons: vec![icon], ..BlueprintState::default() };
-        let save = Command::BlueprintSave { q: 7, slot: 3, copy: false, state };
+        let save = Command::BlueprintSave { q: 7, slot: 3, path: vec![], copy: false, state };
         assert_eq!(
             command_json(&save),
             [json!({"t": "bp_save", "q": 7, "i": 3, "name": "Mine", "ic": [[1, "item", "iron-plate"]]})],
@@ -1890,7 +2014,7 @@ mod tests {
             removed_tiles: vec![7],
             ..BlueprintState::default()
         };
-        let save = Command::BlueprintSave { q: 8, slot: -1, copy: true, state };
+        let save = Command::BlueprintSave { q: 8, slot: -1, path: vec![], copy: true, state };
         assert_eq!(
             command_json(&save),
             [json!({
@@ -1904,8 +2028,14 @@ mod tests {
 
     #[test]
     fn the_planner_window_says_its_open_and_copy_and_its_slot() {
-        assert_eq!(command_json(&Command::PlannerOpen { q: 3, slot: 4 }), [json!({"t": "pl_open", "q": 3, "i": 4})]);
-        assert_eq!(command_json(&Command::PlannerCopy { q: 3, slot: -1 }), [json!({"t": "pl_copy", "q": 3, "i": -1})]);
+        assert_eq!(
+            command_json(&Command::PlannerOpen { q: 3, slot: 4, path: vec![] }),
+            [json!({"t": "pl_open", "q": 3, "i": 4})]
+        );
+        assert_eq!(
+            command_json(&Command::PlannerCopy { q: 3, slot: -1, path: vec![] }),
+            [json!({"t": "pl_copy", "q": 3, "i": -1})]
+        );
     }
 
     #[test]
@@ -1916,9 +2046,9 @@ mod tests {
             text: text.into(),
             icons,
         };
-        let bare = Command::PlannerSet { q: 1, slot: 2, change: set("", "", vec![]) };
+        let bare = Command::PlannerSet { q: 1, slot: 2, path: vec![], change: set("", "", vec![]) };
         assert_eq!(command_json(&bare), [json!({"t": "pl_set", "q": 1, "i": 2, "set": "label", "ic": []})]);
-        let full = Command::PlannerSet { q: 1, slot: 2, change: set("Clear", "Hi", vec![icon]) };
+        let full = Command::PlannerSet { q: 1, slot: 2, path: vec![], change: set("Clear", "Hi", vec![icon]) };
         assert_eq!(
             command_json(&full),
             [
@@ -1929,7 +2059,7 @@ mod tests {
 
     #[test]
     fn the_planner_switches_and_the_tile_mode_say_their_numbers() {
-        let set = |change| command_json(&Command::PlannerSet { q: 1, slot: 2, change })[0].clone();
+        let set = |change| command_json(&Command::PlannerSet { q: 1, slot: 2, path: vec![], change })[0].clone();
         assert_eq!(set(PlannerChange::TreesOnly(true)), json!({"t": "pl_set", "q": 1, "i": 2, "set": "trees", "v": 1}));
         assert_eq!(
             set(PlannerChange::EntityBlacklist(false)),
@@ -1955,6 +2085,7 @@ mod tests {
             command_json(&Command::PlannerSet {
                 q: 1,
                 slot: 2,
+                path: vec![],
                 change: PlannerChange::EntityFilter { index: 12, filter },
             })[0]
                 .clone()
@@ -1974,13 +2105,19 @@ mod tests {
         let tile = Command::PlannerSet {
             q: 1,
             slot: 2,
+            path: vec![],
             change: PlannerChange::TileFilter { index: 3, name: Some("concrete".into()) },
         };
         assert_eq!(
             command_json(&tile),
             [json!({"t": "pl_set", "q": 1, "i": 2, "set": "tf", "n": 3, "name": "concrete"})]
         );
-        let emptied = Command::PlannerSet { q: 1, slot: 2, change: PlannerChange::TileFilter { index: 3, name: None } };
+        let emptied = Command::PlannerSet {
+            q: 1,
+            slot: 2,
+            path: vec![],
+            change: PlannerChange::TileFilter { index: 3, name: None },
+        };
         assert_eq!(command_json(&emptied), [json!({"t": "pl_set", "q": 1, "i": 2, "set": "tf", "n": 3})]);
     }
 
@@ -1996,6 +2133,7 @@ mod tests {
             command_json(&Command::PlannerSet {
                 q: 1,
                 slot: 2,
+                path: vec![],
                 change: PlannerChange::Mapping { index: 5, side, thing },
             })[0]
                 .clone()
@@ -2014,10 +2152,12 @@ mod tests {
     #[test]
     fn a_save_moves_the_kept_things_by_its_shift_only_when_there_is_one() {
         let moved = BlueprintState { shift: [196, -3], ..BlueprintState::default() };
-        let value = &command_json(&Command::BlueprintSave { q: 2, slot: 1, copy: false, state: moved })[0];
+        let value =
+            &command_json(&Command::BlueprintSave { q: 2, slot: 1, path: vec![], copy: false, state: moved })[0];
         assert_eq!(value["mv"], json!([196, -3]));
         let still = BlueprintState::default();
-        let value = &command_json(&Command::BlueprintSave { q: 2, slot: 1, copy: false, state: still })[0];
+        let value =
+            &command_json(&Command::BlueprintSave { q: 2, slot: 1, path: vec![], copy: false, state: still })[0];
         assert!(value.get("mv").is_none(), "a zero shift is left out");
     }
 
@@ -2025,7 +2165,7 @@ mod tests {
     fn a_relative_grid_says_no_abs_and_no_pos() {
         let grid = BlueprintGrid { size: [2, 2], absolute: false, position: None };
         let state = BlueprintState { grid: Some(grid), ..BlueprintState::default() };
-        let value = &command_json(&Command::BlueprintSave { q: 1, slot: 0, copy: false, state })[0];
+        let value = &command_json(&Command::BlueprintSave { q: 1, slot: 0, path: vec![], copy: false, state })[0];
         assert_eq!(value["snap"], json!([2, 2]));
         assert!(value.get("abs").is_none() && value.get("pos").is_none());
         assert!(value.get("re").is_none() && value.get("rt").is_none(), "no removals, no ranges");
@@ -2711,5 +2851,81 @@ mod tests {
         assert_eq!(command_json(&craft), [json!({"t": "craft", "recipe": "iron-chest", "n": 5})]);
         let cancel = Command::CancelCraft { i: 3, n: 1 };
         assert_eq!(command_json(&cancel), [json!({"t": "cancel_craft", "i": 3, "n": 1})]);
+    }
+
+    #[test]
+    fn a_page_path_is_sent_only_when_there_is_one() {
+        let path = vec![4, 1];
+        let open = |path: Vec<u32>| command_json(&Command::BlueprintOpen { q: 2, slot: 5, path })[0].clone();
+        assert_eq!(open(path.clone()), json!({"t": "bp_open", "q": 2, "i": 5, "pt": [4, 1]}));
+        assert_eq!(open(Vec::new()), json!({"t": "bp_open", "q": 2, "i": 5}), "an empty path is not sent");
+        let delete = Command::BlueprintDelete { slot: 3, path: path.clone() };
+        assert_eq!(command_json(&delete), [json!({"t": "bp_del", "i": 3, "pt": [4, 1]})]);
+        let copy = Command::PlannerCopy { q: 1, slot: 2, path: path.clone() };
+        assert_eq!(command_json(&copy), [json!({"t": "pl_copy", "q": 1, "i": 2, "pt": [4, 1]})]);
+        let planner = Command::PlannerOpen { q: 1, slot: 2, path: path.clone() };
+        assert_eq!(command_json(&planner), [json!({"t": "pl_open", "q": 1, "i": 2, "pt": [4, 1]})]);
+        let set = Command::PlannerSet { q: 1, slot: 2, path: path.clone(), change: PlannerChange::TreesOnly(true) };
+        assert_eq!(command_json(&set)[0]["pt"], json!([4, 1]));
+        let save = Command::BlueprintSave { q: 1, slot: 2, path, copy: false, state: BlueprintState::default() };
+        assert_eq!(command_json(&save)[0]["pt"], json!([4, 1]));
+        let bare =
+            Command::BlueprintSave { q: 1, slot: 2, path: Vec::new(), copy: false, state: BlueprintState::default() };
+        assert!(command_json(&bare)[0].get("pt").is_none());
+    }
+
+    #[test]
+    fn blueprint_put_says_its_main_slot_only_when_it_has_one() {
+        assert_eq!(command_json(&Command::BlueprintPut { to: None }), [json!({"t": "bp_put"})]);
+        assert_eq!(command_json(&Command::BlueprintPut { to: Some(6) }), [json!({"t": "bp_put", "to": 6})]);
+    }
+
+    #[test]
+    fn the_book_commands_say_their_slot_path_and_numbers() {
+        assert_eq!(
+            book(Command::BookOpen { q: 4, slot: 2, path: vec![3, 1] }),
+            json!({"t": "bk_open", "q": 4, "i": 2, "pt": [3, 1]})
+        );
+        let icon = BlueprintIcon { index: 1, kind: "item".into(), name: "iron-plate".into(), quality: "normal".into() };
+        let label = Command::BookLabel {
+            q: 5,
+            slot: 2,
+            path: Vec::new(),
+            name: "Mine".into(),
+            text: String::new(),
+            icons: vec![icon],
+        };
+        assert_eq!(
+            book(label),
+            json!({"t": "bk_label", "q": 5, "i": 2, "name": "Mine", "ic": [[1, "item", "iron-plate"]]})
+        );
+        let bare = Command::BookLabel {
+            q: 5,
+            slot: -1,
+            path: vec![7],
+            name: String::new(),
+            text: "Hi".into(),
+            icons: Vec::new(),
+        };
+        assert_eq!(book(bare), json!({"t": "bk_label", "q": 5, "i": -1, "pt": [7], "text": "Hi", "ic": []}));
+        let page = Command::BookPage { q: None, slot: 2, path: Vec::new(), step: -1 };
+        assert_eq!(book(page), json!({"t": "bk_page", "i": 2, "d": -1}), "without q it is answered as bp_look");
+        let with_q = Command::BookPage { q: Some(9), slot: 2, path: vec![1], step: 1 };
+        assert_eq!(book(with_q), json!({"t": "bk_page", "i": 2, "d": 1, "q": 9, "pt": [1]}));
+    }
+
+    #[test]
+    fn book_take_says_its_way_as_k_and_book_put_its_place_and_stack() {
+        let take = |how| book(Command::BookTake { q: 3, slot: 4, path: vec![2, 1], how });
+        assert_eq!(take(BookTake::Hand), json!({"t": "bk_take", "q": 3, "i": 4, "pt": [2, 1], "k": 0}));
+        assert_eq!(take(BookTake::One)["k"], json!(1));
+        assert_eq!(take(BookTake::All)["k"], json!(2));
+        let put = Command::BookPut { q: 3, slot: 4, path: Vec::new(), place: 5, from: -1 };
+        assert_eq!(book(put), json!({"t": "bk_put", "q": 3, "i": 4, "n": 5, "s": -1}));
+    }
+
+    /// The JSON of a book command (see `command_json`).
+    fn book(command: Command) -> Value {
+        command_json(&command).swap_remove(0)
     }
 }

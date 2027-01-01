@@ -274,6 +274,8 @@ pub struct Open {
     pub trees_w: f64,
     pub whitelist_w: f64,
     pub blacklist_w: f64,
+    /// The planner's path in a book (see `Command::BookOpen`): empty for the planner in `slot` itself.
+    pub path: Vec<u32>,
 }
 
 impl Open {
@@ -282,6 +284,7 @@ impl Open {
     pub fn new(info: PlannerInfo, item: String, slots: u32) -> Self {
         Self {
             slot: info.slot,
+            path: Vec::new(),
             item,
             slots,
             info,

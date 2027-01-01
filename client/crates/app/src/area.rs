@@ -4,7 +4,7 @@
 
 use unleashed_assets::building::PlannerKind;
 use unleashed_assets::cursor::AreaBorders;
-use unleashed_protocol::{Clip, ClipEntity, Command, PlannerChange};
+use unleashed_protocol::{Clip, ClipEntity, Command, HeldPage, PlannerChange};
 
 use crate::control::BuildMode;
 use crate::keybinds::{Control, Input, Keybinds, Mods};
@@ -22,6 +22,9 @@ pub enum Tool {
     Blueprint,
     /// Marks an area for upgrade (Shift takes the marks off, the right button downgrades).
     Upgrade,
+    /// A blueprint book in the hand: it drags nothing and places nothing. Its active page is what the hand uses (see
+    /// `AreaHand::book`).
+    Book,
 }
 
 /// What the hand holds for the area tools.
@@ -92,6 +95,9 @@ pub struct AreaHand {
     pub window: bool,
     /// The main slot a drag fills with the empty blueprint in the hand (see `begin_into`).
     pub into: Option<i32>,
+    /// Whether the hand's item is a blueprint book: what it holds is the book's active page, or the book itself when
+    /// it is empty. Set by `answer` from a clip with `held`, cleared by `put_away`.
+    pub book: bool,
     /// The contents of a blueprint whose window is asked for, with their numbers (see `answer`).
     pub window_clip: Option<Clip>,
     /// The slot whose window the caller asks for next: a new blueprint made for its window.
@@ -154,7 +160,7 @@ pub fn takes(tool: Tool, kind: &str, player_made: bool, ghost: bool, minable: bo
         Tool::Copy | Tool::Cut => player_made && !COPY_LEAVES.contains(&kind),
         Tool::Blueprint => player_made,
         Tool::Deconstruct => minable && !DECON_LEAVES.contains(&kind),
-        Tool::Upgrade => false,
+        Tool::Upgrade | Tool::Book => false,
     }
 }
 
@@ -205,7 +211,7 @@ pub fn floor_boxes(tool: Tool, area: [f64; 4], floors: &[Floor], entity_taken: b
         .filter(|f| match tool {
             Tool::Copy | Tool::Cut | Tool::Blueprint => f.in_blueprint && f.minable && !entity_taken,
             Tool::Deconstruct => f.ghost || (f.minable && !entity_taken),
-            Tool::Upgrade => false,
+            Tool::Upgrade | Tool::Book => false,
         })
         .map(|f| {
             let [x, y] = f.tile.map(|v| v as f64);
@@ -237,18 +243,22 @@ pub fn border_colour(borders: &AreaBorders, tool: Tool, kind: DragKind) -> [f32;
         (Tool::Upgrade, DragKind::Shift) => borders.upgrade_cancel,
         (Tool::Upgrade, DragKind::Reverse) => borders.downgrade,
         (Tool::Upgrade, DragKind::Plain) => borders.upgrade,
+        // The book drags nothing, so its colour is never drawn.
+        (Tool::Book, _) => borders.blueprint,
     }
 }
 
-/// The name of the item a tool is, whose icon the hand shows by the cursor.
-pub fn item_name(tool: Tool) -> &'static str {
-    match tool {
+/// The name of the item a tool is, whose icon the hand shows by the cursor. None for the book: its item is the data's
+/// planner of that kind (see `Game::planner_item`).
+pub fn item_name(tool: Tool) -> Option<&'static str> {
+    Some(match tool {
         Tool::Copy => "copy-paste-tool",
         Tool::Cut => "cut-paste-tool",
         Tool::Deconstruct => "deconstruction-planner",
         Tool::Blueprint => "blueprint",
         Tool::Upgrade => "upgrade-planner",
-    }
+        Tool::Book => return None,
+    })
 }
 
 /// Where a copy's middle goes for a cursor at `at`, on each axis: the middle of a tile for an odd number of tiles
@@ -340,6 +350,7 @@ pub fn planner_tool(kind: PlannerKind) -> Tool {
         PlannerKind::Blueprint => Tool::Blueprint,
         PlannerKind::Deconstruction => Tool::Deconstruct,
         PlannerKind::Upgrade => Tool::Upgrade,
+        PlannerKind::Book => Tool::Book,
     }
 }
 
@@ -461,8 +472,12 @@ impl AreaHand {
     }
 
     /// The tool and slot the hand holds from a slot, for the slot rule (see [`slot_rule`]): the tool's own, or Blueprint
-    /// for a held blueprint. None for a copy, or nothing held.
+    /// for a held blueprint. A book in the hand is Book whatever page it holds, so that the slot rule doesn't take it
+    /// again. None for a copy, or nothing held.
     pub fn slot_tool(&self) -> Option<(Tool, i32)> {
+        if self.book {
+            return Some((Tool::Book, self.slot));
+        }
         match self.held? {
             Held::Tool(tool) => Some((tool, self.slot)),
             Held::Blueprint => Some((Tool::Blueprint, self.slot)),
@@ -530,12 +545,13 @@ impl AreaHand {
     }
 
     /// Takes the item in main slot `slot` into the hand as `tool`: the hand's item goes away first, and its command is
-    /// returned with the new one. A blueprint asks for its copy (`BlueprintLook`), and holds nothing until it comes.
+    /// returned with the new one. A blueprint or a book asks for its copy (`BlueprintLook`), and holds what the answer
+    /// says (see `answer`).
     pub fn take_slot(&mut self, tool: Tool, slot: i32) -> Vec<Command> {
         let mut commands: Vec<Command> = self.put_away().into_iter().collect();
         self.held = Some(Held::Tool(tool));
         self.slot = slot;
-        if tool == Tool::Blueprint {
+        if matches!(tool, Tool::Blueprint | Tool::Book) {
             commands.push(Command::BlueprintLook { slot });
         }
         commands
@@ -548,6 +564,14 @@ impl AreaHand {
     /// copy or cut tool is and no drag is going on, so a drag still sends its command.
     pub fn answer(&mut self, part: Clip) {
         let Some(clip) = self.gather(part) else { return };
+        // What the hand holds as a book or its page (`held`) is for the hand's slot, and comes before the empty case,
+        // which would put a library stack's slot back to 0.
+        if let Some(held) = clip.held {
+            if clip.slot == Some(self.slot) {
+                self.hold_page(clip, held);
+            }
+            return;
+        }
         // A blueprint's contents for its window come with their numbers, whichever slot they are for.
         if !clip.numbers.is_empty() || !clip.tile_numbers.is_empty() {
             self.window_clip = Some(clip);
@@ -596,6 +620,29 @@ impl AreaHand {
         }
     }
 
+    /// Holds what the bridge says the hand holds for its slot (`held`, with `book` for a book's stack): a page's copy,
+    /// or the tool a deconstruction, upgrade, empty page or empty book makes. Its slot stays, so a library stack stays
+    /// -1. A drag or a held paste in progress is dropped, and an empty page's fill (`into`) is not set. `Gone` lets go
+    /// of the hand without a command.
+    fn hold_page(&mut self, clip: Clip, held: HeldPage) {
+        self.drag = None;
+        self.pasting = None;
+        self.into = None;
+        self.book = clip.book;
+        self.print = None;
+        self.print_turn = Turn::default();
+        match held {
+            HeldPage::Blueprint => {
+                self.held = Some(Held::Blueprint);
+                self.print = Some(clip);
+            }
+            HeldPage::Deconstruction => self.held = Some(Held::Tool(Tool::Deconstruct)),
+            HeldPage::Upgrade => self.held = Some(Held::Tool(Tool::Upgrade)),
+            HeldPage::Empty => self.held = Some(Held::Tool(if clip.book { Tool::Book } else { Tool::Blueprint })),
+            HeldPage::Gone => self.forget(),
+        }
+    }
+
     /// Adds one part of a copy. Part 1 begins anew, and a part out of order drops what was gathered. Returns the whole
     /// copy when this part completes it.
     fn gather(&mut self, part: Clip) -> Option<Clip> {
@@ -635,7 +682,8 @@ impl AreaHand {
     pub fn press(&mut self, at: [f64; 2], mode: BuildMode) -> Option<Command> {
         match self.held? {
             Held::Tool(tool) => {
-                if self.drag.is_some() {
+                // A book in the hand drags nothing. A page in it places (see the copy's press below).
+                if self.drag.is_some() || tool == Tool::Book {
                     return None;
                 }
                 let kind = match (mode, tool) {
@@ -722,6 +770,7 @@ impl AreaHand {
                 cancel: drag.kind == DragKind::Shift,
                 down: drag.kind == DragKind::Reverse,
             },
+            Tool::Book => return None,
         })
     }
 
@@ -742,7 +791,7 @@ impl AreaHand {
     /// clipboard's copy stays for a paste. Returns `BlueprintPut` when the blueprint was in the library stack, which the
     /// hand lets go of.
     pub fn put_away(&mut self) -> Option<Command> {
-        let command = (self.slot == -1).then_some(Command::BlueprintPut);
+        let command = (self.slot == -1).then_some(Command::BlueprintPut { to: None });
         self.held = None;
         self.drag = None;
         self.pasting = None;
@@ -750,6 +799,7 @@ impl AreaHand {
         self.keep = false;
         self.window = false;
         self.into = None;
+        self.book = false;
         self.print = None;
         self.print_turn = Turn::default();
         command
@@ -796,6 +846,12 @@ impl AreaHand {
         self.slot = -1;
         self.keep = true;
         command
+    }
+
+    /// The command that moves the book in the hand's active page on by `step` (1 or -1), for the cycle keys. None
+    /// without a book in the hand, so that the key does nothing there.
+    pub fn page_step(&self, step: i32) -> Option<Command> {
+        self.book.then_some(Command::BookPage { q: None, slot: self.slot, path: Vec::new(), step })
     }
 
     /// Turns the held copy a quarter (`reverse`: the other way). Returns whether there was a copy to turn.
@@ -944,7 +1000,7 @@ pub fn command_line(c: &Command) -> Option<String> {
             u8::from(*mirror)
         ),
         Command::BlueprintLook { slot } => format!("area: look at the blueprint in slot {slot}"),
-        Command::BlueprintPut => "area: the library stack's blueprint goes back".to_string(),
+        Command::BlueprintPut { .. } => "area: the library stack's blueprint goes back".to_string(),
         Command::Upgrade { slot, area, cancel, down } => {
             let what = match (cancel, down) {
                 (true, _) => "unmark upgrade",
@@ -961,7 +1017,7 @@ pub fn command_line(c: &Command) -> Option<String> {
                 format!("blueprint window: save slot {slot}")
             }
         }
-        Command::BlueprintDelete { slot } => format!("blueprint window: delete slot {slot}"),
+        Command::BlueprintDelete { slot, .. } => format!("blueprint window: delete slot {slot}"),
         Command::PlannerOpen { slot, .. } => format!("planner window: open slot {slot}"),
         Command::PlannerCopy { slot, .. } => format!("planner window: copy slot {slot}"),
         Command::PlannerSet { slot, change, .. } => {
@@ -1668,7 +1724,7 @@ mod tests {
         hand.take(Tool::Blueprint);
         hand.press([0.0, 0.0], BuildMode::Normal);
         hand.release([2.0, 2.0]);
-        assert_eq!(hand.begin_into(4), Some(Command::BlueprintPut));
+        assert_eq!(hand.begin_into(4), Some(Command::BlueprintPut { to: None }));
         assert_eq!((hand.slot, hand.into), (0, Some(4)));
     }
 
@@ -2048,7 +2104,8 @@ mod tests {
     #[test]
     fn each_tool_has_its_own_item() {
         let names = [Tool::Copy, Tool::Cut, Tool::Deconstruct].map(item_name);
-        assert_eq!(names, ["copy-paste-tool", "cut-paste-tool", "deconstruction-planner"]);
+        assert_eq!(names, [Some("copy-paste-tool"), Some("cut-paste-tool"), Some("deconstruction-planner")]);
+        assert_eq!(item_name(Tool::Book), None, "the book's item is the data's, not the tool's");
     }
 
     #[test]
@@ -2074,18 +2131,19 @@ mod tests {
         assert_eq!(command_line(&paste).unwrap(), "area: paste at [0.50, 0.50] dir 4 flipped 1 build mode 2");
         assert!(command_line(&Command::Decon { area: [0.0; 4], cancel: true, slot: 0 }).unwrap().contains("unmark"));
         assert_eq!(command_line(&Command::Undo { id: 1 }), None);
-        assert_eq!(command_line(&Command::BlueprintDelete { slot: 3 }).unwrap(), "blueprint window: delete slot 3");
-        let save = Command::BlueprintSave { q: 1, slot: 2, copy: true, state: Default::default() };
+        let delete = Command::BlueprintDelete { slot: 3, path: Vec::new() };
+        assert_eq!(command_line(&delete).unwrap(), "blueprint window: delete slot 3");
+        let save = Command::BlueprintSave { q: 1, slot: 2, path: Vec::new(), copy: true, state: Default::default() };
         assert_eq!(command_line(&save).unwrap(), "blueprint window: copy of slot 2");
     }
 
     #[test]
     fn the_planner_window_says_its_slot_and_what_it_sets() {
-        let open = Command::PlannerOpen { q: 1, slot: 4 };
+        let open = Command::PlannerOpen { q: 1, slot: 4, path: Vec::new() };
         assert_eq!(command_line(&open).unwrap(), "planner window: open slot 4");
-        let copy = Command::PlannerCopy { q: 1, slot: -1 };
+        let copy = Command::PlannerCopy { q: 1, slot: -1, path: Vec::new() };
         assert_eq!(command_line(&copy).unwrap(), "planner window: copy slot -1");
-        let set = Command::PlannerSet { q: 1, slot: 4, change: PlannerChange::TreesOnly(true) };
+        let set = Command::PlannerSet { q: 1, slot: 4, path: Vec::new(), change: PlannerChange::TreesOnly(true) };
         assert_eq!(command_line(&set).unwrap(), "planner window: slot 4 set trees");
     }
 
@@ -2137,8 +2195,8 @@ mod tests {
 
     #[test]
     fn the_new_tools_have_their_items() {
-        assert_eq!(item_name(Tool::Blueprint), "blueprint");
-        assert_eq!(item_name(Tool::Upgrade), "upgrade-planner");
+        assert_eq!(item_name(Tool::Blueprint), Some("blueprint"));
+        assert_eq!(item_name(Tool::Upgrade), Some("upgrade-planner"));
     }
 
     #[test]
@@ -2364,7 +2422,7 @@ mod tests {
         hand.press([0.0, 0.0], BuildMode::Normal);
         hand.release([1.0, 1.0]);
         hand.answer(slotted(-1, vec![ent(1, 0, 0, 0)]));
-        assert_eq!(hand.put_away(), Some(Command::BlueprintPut));
+        assert_eq!(hand.put_away(), Some(Command::BlueprintPut { to: None }));
         assert_eq!((hand.slot, hand.keep, hand.print.clone(), hand.held), (0, false, None, None));
 
         let mut from_slot = AreaHand::default();
@@ -2380,7 +2438,11 @@ mod tests {
         hand.take(Tool::Blueprint);
         hand.press([0.0, 0.0], BuildMode::Normal);
         hand.release([1.0, 1.0]);
-        assert_eq!(hand.take(Tool::Copy), Some(Command::BlueprintPut), "the library stack goes back first");
+        assert_eq!(
+            hand.take(Tool::Copy),
+            Some(Command::BlueprintPut { to: None }),
+            "the library stack goes back first"
+        );
         assert_eq!(hand.held, Some(Held::Tool(Tool::Copy)));
         assert_eq!(hand.take(Tool::Cut), None, "nothing more to give");
     }
@@ -2394,7 +2456,7 @@ mod tests {
         assert_eq!(hand.take_clip(), (false, None), "no copy: nothing taken, nothing put away");
         assert_eq!(hand.slot, -1, "the library stack stays in the hand");
         hand.answer(clip(vec![ent(1, 0, 0, 0)], [1, 1]));
-        assert_eq!(hand.take_clip(), (true, Some(Command::BlueprintPut)));
+        assert_eq!(hand.take_clip(), (true, Some(Command::BlueprintPut { to: None })));
         assert_eq!(hand.held, Some(Held::Clip));
     }
 
@@ -2405,7 +2467,7 @@ mod tests {
         hand.press([0.0, 0.0], BuildMode::Normal);
         hand.release([1.0, 1.0]);
         let commands = hand.take_slot(Tool::Upgrade, 4);
-        assert_eq!(commands, vec![Command::BlueprintPut], "the upgrade planner asks for nothing");
+        assert_eq!(commands, vec![Command::BlueprintPut { to: None }], "the upgrade planner asks for nothing");
         assert_eq!((hand.slot, hand.held), (4, Some(Held::Tool(Tool::Upgrade))));
     }
 
@@ -2505,7 +2567,7 @@ mod tests {
             command_line(&Command::BlueprintLook { slot: -1 }).unwrap(),
             "area: look at the blueprint in slot -1"
         );
-        assert!(command_line(&Command::BlueprintPut).unwrap().contains("library"));
+        assert!(command_line(&Command::BlueprintPut { to: None }).unwrap().contains("library"));
         let down = Command::Upgrade { slot: 3, area: [0.0; 4], cancel: false, down: true };
         assert!(command_line(&down).unwrap().starts_with("area: downgrade from the planner in slot 3"));
         let cancel = Command::Upgrade { slot: 0, area: [0.0; 4], cancel: true, down: false };
@@ -2628,5 +2690,135 @@ mod tests {
         assert!(draws_boxes(Tool::Deconstruct, -1), "a planner in the library stack draws them");
         assert!(draws_boxes(Tool::Copy, 3), "the copy and blueprint tools are not planners");
         assert!(draws_boxes(Tool::Blueprint, 3));
+    }
+
+    /// The clip the bridge sends for what the hand holds from `slot` (`b`), with `book` for a book's stack (`bk`). A
+    /// blueprint's page has one entity; the other words have none.
+    fn held_clip(slot: i32, held: HeldPage, book: bool) -> Clip {
+        let entities = if held == HeldPage::Blueprint { vec![ent(1, 0, 0, 0)] } else { Vec::new() };
+        Clip { slot: Some(slot), held: Some(held), book, entities, ..Clip::default() }
+    }
+
+    #[test]
+    fn a_held_book_page_makes_the_hand_for_each_kind_from_a_slot() {
+        let mut hand = AreaHand::default();
+        hand.take_slot(Tool::Book, 4);
+        hand.answer(held_clip(4, HeldPage::Blueprint, true));
+        assert_eq!((hand.held, hand.slot, hand.book), (Some(Held::Blueprint), 4, true));
+        assert_eq!(hand.slot_tool(), Some((Tool::Book, 4)), "the book's tool, whatever the page");
+        hand.answer(held_clip(4, HeldPage::Deconstruction, true));
+        assert_eq!((hand.held, hand.slot), (Some(Held::Tool(Tool::Deconstruct)), 4));
+        hand.answer(held_clip(4, HeldPage::Upgrade, true));
+        assert_eq!((hand.held, hand.slot), (Some(Held::Tool(Tool::Upgrade)), 4));
+        hand.answer(held_clip(4, HeldPage::Empty, true));
+        assert_eq!((hand.held, hand.slot, hand.book), (Some(Held::Tool(Tool::Book)), 4, true));
+    }
+
+    #[test]
+    fn a_held_book_page_keeps_the_library_stack_at_slot_minus_one() {
+        let mut hand = AreaHand::default();
+        hand.begin_copy();
+        hand.answer(held_clip(-1, HeldPage::Blueprint, true));
+        assert_eq!((hand.held, hand.slot), (Some(Held::Blueprint), -1));
+        assert!(hand.print.is_some(), "the page's copy is held");
+        hand.answer(held_clip(-1, HeldPage::Empty, false));
+        assert_eq!((hand.held, hand.slot), (Some(Held::Tool(Tool::Blueprint)), -1), "an empty blueprint, not 0");
+        assert!(!hand.book);
+        assert_eq!(hand.into, None, "an empty page in a book is not filled by a drag");
+    }
+
+    #[test]
+    fn a_held_answer_for_another_slot_is_dropped_and_a_page_in_a_book_starts_with_no_turn() {
+        let mut hand = AreaHand::default();
+        hand.take_slot(Tool::Book, 4);
+        hand.answer(held_clip(5, HeldPage::Blueprint, true));
+        assert_eq!(hand.held, Some(Held::Tool(Tool::Book)), "another slot's answer is dropped");
+        hand.answer(held_clip(4, HeldPage::Blueprint, true));
+        hand.rotate(false);
+        hand.answer(held_clip(4, HeldPage::Blueprint, true));
+        assert_eq!(hand.turn(), Turn::default(), "a new page starts with no turn");
+    }
+
+    #[test]
+    fn a_held_answer_drops_a_drag_in_progress() {
+        let mut hand = AreaHand::default();
+        hand.take(Tool::Deconstruct);
+        hand.press([0.0, 0.0], BuildMode::Ghost);
+        assert!(hand.drag.is_some());
+        hand.answer(held_clip(0, HeldPage::Upgrade, false));
+        assert_eq!((hand.drag, hand.held), (None, Some(Held::Tool(Tool::Upgrade))));
+    }
+
+    #[test]
+    fn gone_lets_go_of_the_hand_without_a_command() {
+        let mut hand = AreaHand::default();
+        hand.begin_copy();
+        hand.answer(held_clip(-1, HeldPage::Gone, false));
+        assert_eq!((hand.held, hand.slot, hand.book), (None, 0, false));
+        assert_eq!(hand.put_away(), None, "nothing is left to put away");
+    }
+
+    #[test]
+    fn a_slot_rule_is_quiet_for_a_held_book_whatever_its_page() {
+        let mut hand = AreaHand::default();
+        assert_eq!(slot_rule(true, Some((PlannerKind::Book, 4)), hand.slot_tool()), SlotRule::Take(Tool::Book, 4));
+        assert_eq!(hand.take_slot(Tool::Book, 4), vec![Command::BlueprintLook { slot: 4 }]);
+        assert_eq!(slot_rule(true, Some((PlannerKind::Book, 4)), hand.slot_tool()), SlotRule::Nothing, "asked once");
+        for held in [HeldPage::Blueprint, HeldPage::Deconstruction, HeldPage::Upgrade, HeldPage::Empty] {
+            hand.answer(held_clip(4, held, true));
+            assert_eq!(slot_rule(true, Some((PlannerKind::Book, 4)), hand.slot_tool()), SlotRule::Nothing, "{held:?}");
+        }
+        hand.begin_copy();
+        hand.answer(held_clip(-1, HeldPage::Deconstruction, true));
+        assert_eq!(slot_rule(true, None, hand.slot_tool()), SlotRule::Nothing, "a book in the library stack");
+    }
+
+    #[test]
+    fn a_blueprint_that_is_not_in_a_book_is_still_its_own_tool() {
+        let mut hand = AreaHand::default();
+        hand.take_slot(Tool::Blueprint, 4);
+        hand.answer(held_clip(4, HeldPage::Blueprint, false));
+        assert_eq!(hand.slot_tool(), Some((Tool::Blueprint, 4)));
+        assert_eq!(slot_rule(true, Some((PlannerKind::Blueprint, 4)), hand.slot_tool()), SlotRule::Nothing);
+    }
+
+    #[test]
+    fn a_book_in_the_hand_drags_and_places_nothing() {
+        let mut hand = AreaHand::default();
+        hand.take_slot(Tool::Book, 4);
+        hand.answer(held_clip(4, HeldPage::Empty, true));
+        assert_eq!(hand.press([0.0, 0.0], BuildMode::Normal), None);
+        assert_eq!(hand.press([0.0, 0.0], BuildMode::Ghost), None);
+        assert!(!hand.press_reverse([0.0, 0.0]));
+        assert_eq!(hand.release([2.0, 2.0]), None);
+        assert_eq!(hand.drag_view(), None);
+        assert_eq!(hand.held, Some(Held::Tool(Tool::Book)), "it stays in the hand");
+    }
+
+    #[test]
+    fn the_cycle_keys_send_one_page_step_only_with_a_book_in_the_hand() {
+        let mut hand = AreaHand::default();
+        assert_eq!(hand.page_step(1), None, "no book, no step: the wheel zooms");
+        hand.take_slot(Tool::Book, 4);
+        hand.answer(held_clip(4, HeldPage::Deconstruction, true));
+        assert_eq!(hand.page_step(1), Some(Command::BookPage { q: None, slot: 4, path: Vec::new(), step: 1 }));
+        assert_eq!(hand.page_step(-1), Some(Command::BookPage { q: None, slot: 4, path: Vec::new(), step: -1 }));
+        let mut plain = AreaHand::default();
+        plain.take_slot(Tool::Blueprint, 4);
+        plain.answer(held_clip(4, HeldPage::Blueprint, false));
+        assert_eq!(plain.page_step(1), None, "a blueprint that is not in a book");
+        hand.begin_copy();
+        hand.answer(held_clip(-1, HeldPage::Empty, true));
+        assert_eq!(hand.page_step(1), Some(Command::BookPage { q: None, slot: -1, path: Vec::new(), step: 1 }));
+    }
+
+    #[test]
+    fn putting_the_book_away_clears_it_and_a_library_book_gives_the_library_back() {
+        let mut hand = AreaHand::default();
+        hand.begin_copy();
+        hand.answer(held_clip(-1, HeldPage::Empty, true));
+        assert!(hand.book);
+        assert_eq!(hand.put_away(), Some(Command::BlueprintPut { to: None }));
+        assert!(!hand.book && hand.held.is_none());
     }
 }

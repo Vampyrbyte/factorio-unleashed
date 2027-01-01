@@ -1116,6 +1116,9 @@ pub enum ServerMsg {
     },
     /// `clip`: what the copy tool copied (the answer to `copy`); empty when nothing was copied.
     Clip(Box<Clip>),
+    /// `bkw`: a book window's contents, the answer to `bk_open` and the other book commands, in one or more parts (see
+    /// [`BookPart`]). Boxed: it is large.
+    Book(Box<BookPart>),
     /// `bpw`: the blueprint window's contents, the answer to `bp_open` (see [`BlueprintInfo`]). Boxed: it is large.
     BlueprintInfo(Box<BlueprintInfo>),
     /// `bp_ok`: the answer to a blueprint window's save, copy or new contents (see [`BlueprintOk`]).
@@ -1149,6 +1152,53 @@ pub struct Clip {
     /// missing. The grid is the blueprint's snap to grid (`snap`, `abs`, `pos`), in the first part, or None.
     pub origin: [i64; 2],
     pub grid: Option<BlueprintGrid>,
+    /// What the hand holds now, as `b` says it (see [`HeldPage`]). None when the message has no `b`, or an unknown one.
+    pub held: Option<HeldPage>,
+    /// Whether the stack the hand holds from is a book (`bk` 1): its page is what `held` describes.
+    pub book: bool,
+}
+
+/// What the hand holds after a book's page was looked at, taken or put (`b` of `clip`). `Blueprint` has the page's
+/// contents in the copy; `Empty` is an empty book or blueprint; `Gone` is nothing in the library stack.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeldPage {
+    Blueprint,
+    Deconstruction,
+    Upgrade,
+    Empty,
+    Gone,
+}
+
+/// One part of a book window's contents (`bkw`). `missing` (`no`) when there is no book at the path; then nothing
+/// else is set. The name, description, icons, active place and size come in part 1; every part has its `pages`. `part`
+/// is the part's number from 1 and `parts` the count of parts.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BookPart {
+    pub q: u32,
+    pub slot: i32,
+    pub missing: bool,
+    pub name: String,
+    pub text: String,
+    pub icons: Vec<BlueprintIcon>,
+    /// The active place (`a`), 0 when none.
+    pub active: u32,
+    /// The places in use: the last place a page holds (`size`).
+    pub size: u32,
+    pub pages: Vec<BookPage>,
+    pub part: u32,
+    pub parts: u32,
+}
+
+/// One page of a book: its place (from 1), its item, its label, its description (at most 200 bytes), its icons, and
+/// `set`, false for a blueprint with nothing in it. A page without icons of its own has those of the active page.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BookPage {
+    pub place: u32,
+    pub item: String,
+    pub label: String,
+    pub text: String,
+    pub icons: Vec<BlueprintIcon>,
+    pub set: bool,
 }
 
 /// What the blueprint window shows (`bpw`, the answer to `bp_open`). `missing` (`no`) when the slot holds no blueprint.
@@ -1445,6 +1495,7 @@ pub fn parse_value(v: Value) -> Result<Envelope> {
             "pj" => ServerMsg::Flying(flying(&v)),
             "msg" => ServerMsg::Notice(v.get("text").and_then(Value::as_str).unwrap_or_default().to_owned()),
             "clip" => ServerMsg::Clip(Box::new(clip(&v))),
+            "bkw" => ServerMsg::Book(Box::new(book(&v))),
             "bpw" => ServerMsg::BlueprintInfo(Box::new(blueprint_info(&v))),
             "bp_ok" => ServerMsg::BlueprintOk(blueprint_ok(&v)),
             "plw" => ServerMsg::PlannerInfo(Box::new(planner_info(&v))),
@@ -1478,7 +1529,55 @@ fn clip(v: &Value) -> Clip {
         tile_numbers: whole_numbers(array(v, "tn")),
         origin: ints::<2>(array(v, "o")).unwrap_or([0, 0]),
         grid: blueprint_grid(v),
+        held: v.get("b").and_then(Value::as_str).and_then(held_page),
+        book: v.get("bk").and_then(Value::as_u64).is_some_and(|n| n != 0),
     }
+}
+
+/// What the hand holds by `b` in a `clip`: None for an unknown word.
+fn held_page(word: &str) -> Option<HeldPage> {
+    Some(match word {
+        "blueprint" => HeldPage::Blueprint,
+        "deconstruction" => HeldPage::Deconstruction,
+        "upgrade" => HeldPage::Upgrade,
+        "none" => HeldPage::Empty,
+        "gone" => HeldPage::Gone,
+        _ => return None,
+    })
+}
+
+/// A `bkw`: the book window's contents, one part. `no` makes it missing. A page row that can't be read is left out;
+/// `label`, `text` and `icons` are empty when missing, and `set` is 1 unless the row says 0.
+fn book(v: &Value) -> BookPart {
+    let text = |k: &str| v.get(k).and_then(Value::as_str).unwrap_or_default().to_string();
+    let number = |k: &str| v.get(k).and_then(Value::as_u64).unwrap_or(0) as u32;
+    BookPart {
+        q: blueprint_request(v),
+        slot: v.get("i").and_then(Value::as_i64).and_then(|i| i32::try_from(i).ok()).unwrap_or(0),
+        missing: v.get("no").and_then(Value::as_u64).is_some_and(|n| n != 0),
+        name: text("name"),
+        text: text("text"),
+        icons: array(v, "ic").iter().filter_map(blueprint_icon).collect(),
+        active: number("a"),
+        size: number("size"),
+        pages: array(v, "l").iter().filter_map(book_page).collect(),
+        part: count(v, "p"),
+        parts: count(v, "n"),
+    }
+}
+
+/// One page row of a `bkw`: `[place, item, label, text, icons, set]`.
+fn book_page(row: &Value) -> Option<BookPage> {
+    let [place, item, label, text, icons, set] = row.as_array()?.as_slice() else { return None };
+    Some(BookPage {
+        place: u32::try_from(place.as_u64()?).ok()?,
+        item: item.as_str()?.to_string(),
+        label: label.as_str().unwrap_or_default().to_string(),
+        text: text.as_str().unwrap_or_default().to_string(),
+        // An empty list may come as `{}`, which is no array: no icons then.
+        icons: icons.as_array().map_or_else(Vec::new, |l| l.iter().filter_map(blueprint_icon).collect()),
+        set: set.as_u64().is_none_or(|n| n != 0),
+    })
 }
 
 /// A blueprint's grid from `snap` (its size, left out when there is no grid), `abs` (1 when absolute) and `pos`.
@@ -4026,5 +4125,79 @@ mod tests {
         let ServerMsg::Clip(clip) = parse_line(line).unwrap().msg else { panic!("not clip") };
         assert_eq!((clip.part, clip.parts), (2, 3));
         assert_eq!(clip.entities.len(), 1);
+    }
+
+    #[test]
+    fn clip_says_what_the_hand_holds_by_b_and_whether_it_is_a_book() {
+        let held = |word: &str| {
+            let line = format!(r#"{{"t":"clip","i":3,"bk":1,"b":"{word}","l":[]}}"#);
+            let ServerMsg::Clip(clip) = parse_line(&line).unwrap().msg else { panic!("not clip") };
+            (clip.held, clip.book)
+        };
+        assert_eq!(held("blueprint"), (Some(HeldPage::Blueprint), true));
+        assert_eq!(held("deconstruction"), (Some(HeldPage::Deconstruction), true));
+        assert_eq!(held("upgrade"), (Some(HeldPage::Upgrade), true));
+        assert_eq!(held("none"), (Some(HeldPage::Empty), true));
+        assert_eq!(held("gone"), (Some(HeldPage::Gone), true));
+        assert_eq!(held("mystery"), (None, true), "an unknown word is no hand");
+        let plain = parse_line(r#"{"t":"clip","i":-1,"l":[]}"#).unwrap().msg;
+        let ServerMsg::Clip(plain) = plain else { panic!("not clip") };
+        assert_eq!((plain.held, plain.book), (None, false), "a clip without b is as before");
+    }
+
+    #[test]
+    fn bkw_whole_says_its_name_active_place_size_and_pages() {
+        let line = r#"{"t":"bkw","q":4,"i":2,"name":"Book","text":"Hi","ic":[[1,"item","iron-plate"]],"a":3,"size":5,"l":[[1,"transport-belt","Belts","",[],1],[3,"iron-chest","","",[[1,"item","iron-plate"]],0],["bad"]]}"#;
+        let ServerMsg::Book(book) = parse_line(line).unwrap().msg else { panic!("not bkw") };
+        assert_eq!((book.q, book.slot, book.missing), (4, 2, false));
+        assert_eq!((book.name.as_str(), book.text.as_str()), ("Book", "Hi"));
+        assert_eq!(book.icons.len(), 1);
+        assert_eq!((book.active, book.size), (3, 5));
+        assert_eq!((book.part, book.parts), (1, 1));
+        let belts = BookPage {
+            place: 1,
+            item: "transport-belt".into(),
+            label: "Belts".into(),
+            text: String::new(),
+            icons: Vec::new(),
+            set: true,
+        };
+        let chest = BookPage {
+            place: 3,
+            item: "iron-chest".into(),
+            label: String::new(),
+            text: String::new(),
+            icons: vec![BlueprintIcon {
+                index: 1,
+                kind: "item".into(),
+                name: "iron-plate".into(),
+                quality: "normal".into(),
+            }],
+            set: false,
+        };
+        assert_eq!(book.pages, vec![belts, chest], "a row that can't be read is left out");
+    }
+
+    #[test]
+    fn bkw_with_empty_lists_as_objects_and_missing_says_no() {
+        let ServerMsg::Book(empty) = parse_line(r#"{"t":"bkw","q":1,"i":2,"ic":{},"l":{}}"#).unwrap().msg else {
+            panic!("not bkw")
+        };
+        assert!(empty.icons.is_empty() && empty.pages.is_empty() && !empty.missing);
+        let ServerMsg::Book(gone) = parse_line(r#"{"t":"bkw","q":5,"i":-1,"no":1}"#).unwrap().msg else {
+            panic!("not bkw")
+        };
+        assert!(gone.missing && gone.pages.is_empty(), "nothing else is set then");
+        assert_eq!(gone.slot, -1);
+    }
+
+    #[test]
+    fn bkw_in_parts_says_its_part_and_count() {
+        let line = r#"{"t":"bkw","q":1,"i":2,"p":2,"n":2,"l":[[7,"wooden-chest","","",{},1]]}"#;
+        let ServerMsg::Book(part) = parse_line(line).unwrap().msg else { panic!("not bkw") };
+        assert_eq!((part.part, part.parts), (2, 2));
+        assert_eq!(part.pages.len(), 1);
+        assert_eq!(part.pages[0].place, 7);
+        assert!(part.pages[0].set && part.pages[0].icons.is_empty());
     }
 }

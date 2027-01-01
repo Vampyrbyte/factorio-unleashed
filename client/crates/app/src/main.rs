@@ -2152,6 +2152,22 @@ impl App {
                 return;
             }
         }
+        // Shift + wheel turns the pages of a book in the hand, before the zoom. Without a book in the hand nothing
+        // here takes the input, and the wheel zooms as before.
+        if pressed
+            && !self.opts.spectate
+            && let Some(game) = self.game.as_mut()
+            && game.area.book
+        {
+            let forwards = self.keybinds.pressed(Control::CycleBlueprintForwards, input, mods);
+            let backwards = self.keybinds.pressed(Control::CycleBlueprintBackwards, input, mods);
+            if forwards || backwards {
+                if let Some(command) = game.area.page_step(if forwards { 1 } else { -1 }) {
+                    game.send(command);
+                }
+                return;
+            }
+        }
         // A release ends a held area tool's drag or paste, whatever the modifiers, and before any window takes it.
         if !pressed {
             self.area_release(input);
@@ -3022,9 +3038,14 @@ impl App {
                 let shown = held_item
                     .filter(|_| !blueprint_open)
                     .map(|(item, at)| (item, inventory::hand_count(&game.hand, &game.world.main_slots), at));
-                let tool_item = match game.area.held {
-                    Some(area::Held::Tool(tool)) => Some(ItemId::new(area::item_name(tool), "normal")),
-                    _ => None,
+                // A book in the hand shows the book's picture whichever page it holds.
+                let tool_item = if game.area.book {
+                    game.planner_item(unleashed_assets::building::PlannerKind::Book)
+                } else {
+                    match game.area.held {
+                        Some(area::Held::Tool(tool)) => area::item_name(tool).map(|name| ItemId::new(name, "normal")),
+                        _ => None,
+                    }
                 };
                 let tool_shown = tool_item
                     .as_ref()
@@ -4368,7 +4389,7 @@ impl App {
         self.blueprint_next += 1;
         self.blueprint_ask = Some(BlueprintAsk { q, slot });
         if let Some(game) = self.game.as_ref() {
-            game.send(Command::BlueprintOpen { q, slot });
+            game.send(Command::BlueprintOpen { q, slot, path: Vec::new() });
         }
     }
 
@@ -4721,6 +4742,10 @@ impl App {
             .map(|(item, _)| item.clone());
         let Some(item) = item else { return false };
         let Some(kind) = game.planner_kind(&item) else { return false };
+        // A book has no window of this kind yet (BK2b): the step does nothing for it, as before.
+        if kind == unleashed_assets::building::PlannerKind::Book {
+            return false;
+        }
         let name = item.name().to_string();
         let Ok(slot) = i32::try_from(slot) else { return false };
         if kind == unleashed_assets::building::PlannerKind::Blueprint {
@@ -4776,7 +4801,7 @@ impl App {
         let q = self.blueprint_next;
         self.blueprint_next += 1;
         self.planner_ask = Some(PlannerAsk { q, item });
-        self.blueprint_send(Command::PlannerOpen { q, slot });
+        self.blueprint_send(Command::PlannerOpen { q, slot, path: Vec::new() });
     }
 
     /// The next request number, for a command whose answer is not waited for by a window (a change or a copy).
@@ -4881,22 +4906,22 @@ impl App {
             }
             PlannerOutcome::Set(change) => {
                 let q = self.next_request();
-                self.blueprint_send(Command::PlannerSet { q, slot: open.slot, change });
+                self.blueprint_send(Command::PlannerSet { q, slot: open.slot, path: open.path.clone(), change });
                 self.planner = Some(open);
             }
             PlannerOutcome::Copy => {
                 let tool = if open.is_upgrade() { Tool::Upgrade } else { Tool::Deconstruct };
-                let (q, slot) = (self.next_request(), open.slot);
+                let (q, slot, path) = (self.next_request(), open.slot, open.path.clone());
                 self.hand_home();
                 let put = self.game.as_mut().and_then(|g| g.area.begin_planner_copy(tool));
                 if let Some(put) = put {
                     self.blueprint_send(put);
                 }
-                self.blueprint_send(Command::PlannerCopy { q, slot });
+                self.blueprint_send(Command::PlannerCopy { q, slot, path });
                 self.planner_back();
             }
             PlannerOutcome::Delete => {
-                self.blueprint_send(Command::BlueprintDelete { slot: open.slot });
+                self.blueprint_send(Command::BlueprintDelete { slot: open.slot, path: open.path.clone() });
                 self.planner_back();
             }
             PlannerOutcome::Close => self.planner_back(),
@@ -4982,9 +5007,9 @@ impl App {
     fn planner_pick_set(&mut self, pick: planner_window::Pick, key: &str, spec: Option<&quality_bar::Spec>) {
         let Some(open) = self.planner.as_ref() else { return };
         let Some(change) = open.chosen(pick, key, spec) else { return };
-        let slot = open.slot;
+        let (slot, path) = (open.slot, open.path.clone());
         let q = self.next_request();
-        self.blueprint_send(Command::PlannerSet { q, slot, change });
+        self.blueprint_send(Command::PlannerSet { q, slot, path, change });
     }
 
     /// Sets the planner's dialog icon `index` to the signal `key` (`kind/NAME`), as the blueprint's icons are set.

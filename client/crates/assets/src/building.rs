@@ -81,6 +81,8 @@ pub enum PlannerKind {
     Deconstruction,
     /// An upgrade planner (`upgrade-item`).
     Upgrade,
+    /// A blueprint book (`blueprint-book`): its active page is what the hand uses.
+    Book,
 }
 
 /// The game's preview and ghost tints, RGBA 0-1, straight alpha.
@@ -219,6 +221,7 @@ impl BuildDb {
                 "blueprint" => PlannerKind::Blueprint,
                 "deconstruction-item" => PlannerKind::Deconstruction,
                 "upgrade-item" => PlannerKind::Upgrade,
+                "blueprint-book" => PlannerKind::Book,
                 _ => continue,
             };
             for name in protos.as_object().into_iter().flat_map(|p| p.keys()) {
@@ -870,13 +873,15 @@ mod tests {
             "blueprint": {"blueprint": {"stack_size": 1}},
             "deconstruction-item": {"deconstruction-planner": {"stack_size": 1}},
             "upgrade-item": {"upgrade-planner": {"stack_size": 1}},
+            "blueprint-book": {"blueprint-book": {"stack_size": 1}},
             "item": {"iron-plate": {"stack_size": 100}},
         });
         let db = BuildDb::from_dump(&dump);
         assert_eq!(db.planners.get("blueprint"), Some(&PlannerKind::Blueprint));
         assert_eq!(db.planners.get("deconstruction-planner"), Some(&PlannerKind::Deconstruction));
         assert_eq!(db.planners.get("upgrade-planner"), Some(&PlannerKind::Upgrade));
-        assert_eq!(db.planners.len(), 3, "an ordinary item is not a planner");
+        assert_eq!(db.planners.get("blueprint-book"), Some(&PlannerKind::Book));
+        assert_eq!(db.planners.len(), 4, "an ordinary item is not a planner");
     }
 
     #[test]
