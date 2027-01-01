@@ -10,7 +10,6 @@ mod belt_drag;
 mod belt_sim;
 mod belts;
 mod blueprint_window;
-#[allow(dead_code)]
 mod book_window;
 mod camera;
 mod chest;
@@ -68,12 +67,14 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use blueprint_window::Outcome as BlueprintOutcome;
+use book_window::Outcome as BookOutcome;
 use glam::DVec2;
 use planner_window::Outcome as PlannerOutcome;
 use unleashed_assets::DeathWords;
+use unleashed_assets::building::PlannerKind;
 use unleashed_protocol::MapSide;
 use unleashed_protocol::{
-    Amount, BlueprintIcon, BlueprintOk, Command, Filter, Grid, ItemId, QualityInfo, Role, Target,
+    Amount, BlueprintIcon, BlueprintOk, BookTake, Command, Filter, Grid, ItemId, QualityInfo, Role, Target,
 };
 use unleashed_render::{Lighting, Panel, PresentMode, Renderer, SpriteInstance, UiQuad};
 use winit::application::ApplicationHandler;
@@ -473,6 +474,17 @@ struct App {
     planner_ask: Option<PlannerAsk>,
     /// The planner window's quads, drawn again each frame while it is open.
     planner_quads: Vec<UiQuad>,
+    /// The blueprint book window, while it is open (see `book_window`).
+    book: Option<book_window::Open>,
+    /// The book window's request on its way, and the book of the window: its answer must have the request's number.
+    book_ask: Option<BookAsk>,
+    /// The book a page window opened from a book goes back to when it closes (see `page_back`). It stays while the
+    /// character's window waits for the book, and goes when the book window closes.
+    book_back: Option<book_window::BookRef>,
+    /// The view the book window was last shown in: the next book opens in it.
+    book_view: book_window::View,
+    /// The book window's quads, drawn again each frame while it is open.
+    book_quads: Vec<UiQuad>,
     /// The last blueprint window request sent (`bp_open`): its answer must have its number.
     blueprint_ask: Option<BlueprintAsk>,
     /// The number the next blueprint window request gets.
@@ -529,18 +541,73 @@ enum DialogRoute {
     Drop,
 }
 
-/// The last blueprint window request sent: its number and the slot asked for.
-#[derive(Debug, Clone, Copy)]
+/// The last blueprint window request sent: its number, the slot asked for and the path of its page (empty for the stack).
+#[derive(Debug, Clone)]
 struct BlueprintAsk {
     q: u32,
     slot: i32,
+    path: Vec<u32>,
 }
 
-/// A planner window's request on its way: its number, the planner's main slot and its item's name (the window's title).
+/// A planner window's request on its way: its number, the planner's main slot, its item's name (the window's title) and
+/// the path of its page (empty for the planner in the slot).
 #[derive(Debug, Clone)]
 struct PlannerAsk {
     q: u32,
     item: String,
+    path: Vec<u32>,
+}
+
+/// The last book window request sent (or the window's last command): its number and the book it is for.
+#[derive(Debug, Clone)]
+struct BookAsk {
+    q: u32,
+    book: book_window::BookRef,
+}
+
+/// The hit that is over a book window's part a script names, as `open` has it now: the dialog's parts while the dialog is
+/// open, the question's two buttons while it asks (the delete button is the question's then), and else the window's. None
+/// when the window has no such part now.
+fn book_spot_hit(open: &book_window::Open, spot: input_script::BookSpot) -> Option<book_window::Hit> {
+    use book_window::{Hit, View};
+    use input_script::BookSpot as Spot;
+    let dialog = open.edit.is_some();
+    let asking = open.asking;
+    let window = |hit: Hit| (!dialog && !asking).then_some(hit);
+    match spot {
+        Spot::Close => {
+            if dialog {
+                Some(Hit::EditClose)
+            } else {
+                window(Hit::Close)
+            }
+        }
+        Spot::Name => {
+            if dialog {
+                Some(Hit::EditName)
+            } else {
+                window(Hit::Name)
+            }
+        }
+        Spot::Text => dialog.then_some(Hit::EditText),
+        Spot::Confirm => dialog.then_some(Hit::Confirm),
+        Spot::Icon(n) => dialog.then_some(Hit::EditIcon(n)),
+        Spot::Back => asking.then_some(Hit::Back),
+        Spot::Delete => {
+            if asking {
+                Some(Hit::DeleteBook)
+            } else {
+                window(Hit::Delete)
+            }
+        }
+        Spot::Pencil => window(Hit::Pencil),
+        Spot::Copy => window(Hit::Copy),
+        Spot::List => window(Hit::View(View::List)),
+        Spot::Grid => window(Hit::View(View::Grid)),
+        Spot::Slots => window(Hit::View(View::Slots)),
+        Spot::Page(n) => window(Hit::Place(n)),
+        Spot::Main(n) => window(Hit::Main(n)),
+    }
 }
 
 /// The hit that is over a planner window's part a script names, as `open` has it now: the dialog's parts while the dialog
@@ -703,6 +770,11 @@ impl App {
             planner: None,
             planner_ask: None,
             planner_quads: Vec::new(),
+            book: None,
+            book_ask: None,
+            book_back: None,
+            book_view: book_window::View::List,
+            book_quads: Vec::new(),
             notice: None,
             chest_aiming: false,
             equipment_unit: None,
@@ -966,6 +1038,7 @@ impl App {
             Step::RequestSlider { low, position } => self.script_request_slider(low, position),
             Step::Blueprint(spot) => self.script_blueprint(spot),
             Step::Planner(spot) => self.script_planner(spot),
+            Step::Book(spot) => self.script_book(spot),
             Step::GroupField(spot) => self.script_group_field(spot),
             Step::Group(name, act) => self.script_group(&name, act),
             Step::Setting(spot) => self.script_setting(spot),
@@ -1398,8 +1471,8 @@ impl App {
         let kept = if self.planner_pick().is_some() {
             self.planner_pick_screen().is_some()
         } else if source == picker::Source::Signals {
-            // The signal picker hangs on the blueprint window, and stays while it is open.
-            self.blueprint.is_some()
+            // The signal picker hangs on the blueprint window (or the book's dialog), and stays while it is open.
+            self.blueprint.is_some() || self.book_dialog_open()
         } else {
             self.chest_screen().is_some_and(|screen| screen.unit == unit)
                 && self.chest_settings().is_some_and(|s| s.can_pick(source, slot))
@@ -1433,6 +1506,12 @@ impl App {
 
     /// The rectangle of icon `index` of the open blueprint window, in screen pixels, while the window is open.
     fn blueprint_icon_rect(&self, index: u32) -> Option<[f64; 4]> {
+        // The book's dialog has the icons too: its slot is the dialog's.
+        if self.book_dialog_open() {
+            let (size, scale) = self.screen_scale()?;
+            let place = planner_window::edit_place(size, scale);
+            return Some(blueprint_window::to_screen(place, planner_window::edit_icon(index)));
+        }
         let open = self.blueprint.as_ref()?;
         let renderer = self.renderer.as_ref()?;
         let window = self.window.as_ref()?;
@@ -1636,6 +1715,8 @@ impl App {
                     self.picker = None;
                     if planner.is_some() {
                         self.planner_set_icon(slot, &name);
+                    } else if self.book_dialog_open() {
+                        self.book_set_icon(slot, &name);
                     } else {
                         self.blueprint_set_signal(slot, &name);
                     }
@@ -2905,6 +2986,8 @@ impl App {
                 self.blueprint_quads.clear();
                 let planner_was = !self.planner_quads.is_empty();
                 self.planner_quads.clear();
+                let book_was = !self.book_quads.is_empty();
+                self.book_quads.clear();
                 let cursor = self.cursor_inside.then_some((self.cursor.x, self.cursor.y));
                 // The dialog's quality bar takes the mouse before the picker under it (its open list is over the grid).
                 let request_bar_hit = match (self.request.as_ref(), request_view.as_ref(), cursor) {
@@ -3012,6 +3095,32 @@ impl App {
                         &mut self.planner_quads,
                     );
                 }
+                if let (Some(open), Some(gui), Some(words)) = (self.book.as_mut(), game.gui_db(), game.words()) {
+                    let size = renderer.size();
+                    let scale = window.scale_factor();
+                    let hit = cursor.and_then(|p| open.hit(p, size, scale));
+                    open.measure(ui, gui, words);
+                    // The book's picture is its item's, which the slot holds while the window is open.
+                    let book = book_window::slot_item(&game.world.main_slots, open.slot)
+                        .and_then(|item| gui.icons.get(item.name()))
+                        .map_or(&[][..], Vec::as_slice);
+                    let keys = book_window::CycleKeys::of(&self.keybinds, words);
+                    book_window::draw(
+                        ui,
+                        renderer,
+                        gui,
+                        words,
+                        open,
+                        book,
+                        &game.world.main_slots,
+                        game.hand.stack,
+                        &keys,
+                        size,
+                        scale,
+                        hit,
+                        &mut self.book_quads,
+                    );
+                }
                 if let (Some(notice), Some(gui)) = (self.notice.as_ref(), game.gui_db()) {
                     ui::draw_notice(
                         ui,
@@ -3025,6 +3134,7 @@ impl App {
                 }
                 changed |= blueprint_was || !self.blueprint_quads.is_empty();
                 changed |= planner_was || !self.planner_quads.is_empty();
+                changed |= book_was || !self.book_quads.is_empty();
                 changed |= dialog_was
                     || !self.request_quads.is_empty()
                     || !self.request_list.is_empty()
@@ -3268,6 +3378,7 @@ impl App {
                         self.bar.quads(),
                         self.blueprint_quads.as_slice(),
                         self.planner_quads.as_slice(),
+                        self.book_quads.as_slice(),
                         self.picker_window.quads(),
                         self.request_window.quads(),
                         self.request_quads.as_slice(),
@@ -3649,6 +3760,10 @@ impl App {
         if self.planner.is_some() {
             return if self.cursor_inside { self.planner_target((self.cursor.x, self.cursor.y)) } else { None };
         }
+        // The book window has its own tooltips too.
+        if self.book.is_some() {
+            return if self.cursor_inside { self.book_target((self.cursor.x, self.cursor.y)) } else { None };
+        }
         let game = self.game.as_ref()?;
         if game.hand.item.is_some() || !self.cursor_inside {
             return None;
@@ -3881,7 +3996,11 @@ impl App {
     /// Whether a window of the interface is open and can be seen (the character's or the chest's): then it has the mouse
     /// everywhere.
     fn window_covers(&self) -> bool {
-        self.character_covers() || self.chest_screen().is_some() || self.blueprint.is_some() || self.planner.is_some()
+        self.character_covers()
+            || self.chest_screen().is_some()
+            || self.blueprint.is_some()
+            || self.planner.is_some()
+            || self.book.is_some()
     }
 
     /// Closes the chest window from the client's side (its close button, E, Escape, or the screen's silence): sends
@@ -4387,11 +4506,16 @@ impl App {
 
     /// Asks for the blueprint in `slot` and its window's contents (`bp_open`). The answers come in `blueprint_frame`.
     fn blueprint_request(&mut self, slot: i32) {
+        self.blueprint_request_at(slot, Vec::new());
+    }
+
+    /// Asks for the blueprint at `path` of the book in `slot` (`path` empty: the stack itself), as `blueprint_request`.
+    fn blueprint_request_at(&mut self, slot: i32, path: Vec<u32>) {
         let q = self.blueprint_next;
         self.blueprint_next += 1;
-        self.blueprint_ask = Some(BlueprintAsk { q, slot });
+        self.blueprint_ask = Some(BlueprintAsk { q, slot, path: path.clone() });
         if let Some(game) = self.game.as_ref() {
-            game.send(Command::BlueprintOpen { q, slot, path: Vec::new() });
+            game.send(Command::BlueprintOpen { q, slot, path });
         }
     }
 
@@ -4450,7 +4574,15 @@ impl App {
             self.blueprint_ask = None;
             self.end_blueprint();
             self.end_planner();
+            self.end_book();
             return;
+        }
+        // A blueprint window of a page closes by itself when its slot no longer holds a book (no page is asked for then).
+        if self.blueprint.as_ref().is_some_and(|open| !open.path.is_empty() && !self.slot_is_book(open.slot)) {
+            self.blueprint = None;
+            self.book_back = None;
+            log::info!("blueprint window: closed");
+            self.back_to_character();
         }
         let asked = self.game.as_mut().and_then(|g| g.area.ask.take());
         if let Some(slot) = asked {
@@ -4462,6 +4594,7 @@ impl App {
         }
         self.blueprint_open_when_ready();
         self.planner_frame();
+        self.book_frame();
         // The name and the green button's word are measured as soon as the window and its fonts are there, so that a
         // click before the first drawn frame counts (see `Open::measure`).
         let game = self.game.as_ref();
@@ -4504,7 +4637,7 @@ impl App {
     /// Opens the blueprint window once its request's info and contents have both come. An info that isn't the request's
     /// is dropped, and so is one that is missing or empty (its request too); a contents of another slot is dropped.
     fn blueprint_open_when_ready(&mut self) {
-        let Some(ask) = self.blueprint_ask else { return };
+        let Some(ask) = self.blueprint_ask.clone() else { return };
         let Some(game) = self.game.as_mut() else { return };
         enum Next {
             Wait,
@@ -4537,6 +4670,7 @@ impl App {
                     log::debug!("blueprint window: slot {} holds nothing, so no window", ask.slot);
                 }
                 self.blueprint_ask = None;
+                self.page_missing();
             }
             Next::Open => {
                 let (Some(info), Some(clip)) = (game.blueprint_info.take(), game.area.window_clip.take()) else {
@@ -4546,6 +4680,7 @@ impl App {
                 let mut open = blueprint_window::Open::new(*info, clip, items, &game.world.qualities);
                 open.things = blueprint_things(&game.world, &open.clip);
                 open.rails = clip_has_rails(&game.world, &open.clip);
+                open.path = ask.path.clone();
                 self.blueprint_ask = None;
                 self.blueprint_show(open);
             }
@@ -4565,8 +4700,9 @@ impl App {
             .collect();
         let items = if parts.is_empty() { String::new() } else { format!(", {}", parts.join(", ")) };
         log::info!("blueprint window: slot {} {:?}{items}", open.slot, open.info.name);
-        // A window that replaces the planner's (or another blueprint's) keeps whether the character's window comes back.
-        if self.blueprint.is_none() && self.planner.is_none() {
+        // A window that replaces the planner's (or another blueprint's) keeps whether the character's window comes back. A
+        // page that comes from a book keeps it too: the book's window has it.
+        if self.blueprint.is_none() && self.planner.is_none() && self.book.is_none() && self.book_back.is_none() {
             self.blueprint_back = self.inventory.is_open();
             if self.chest_session.open_unit().is_some() || self.chest_screen().is_some() {
                 self.blueprint_back = false;
@@ -4578,6 +4714,7 @@ impl App {
         self.group = None;
         self.picker = None;
         self.planner = None;
+        self.book = None;
         self.blueprint = Some(open);
     }
 
@@ -4589,6 +4726,15 @@ impl App {
         if self.picker.as_ref().is_some_and(|p| p.source == picker::Source::Signals) {
             self.picker = None;
         }
+    }
+
+    /// Whether the main slot `slot` holds a blueprint book (see `book_window::slot_holds_book`).
+    fn slot_is_book(&self, slot: i32) -> bool {
+        self.game.as_ref().is_some_and(|g| {
+            book_window::slot_holds_book(&g.world.main_slots, slot, |item| {
+                g.planner_kind(item) == Some(PlannerKind::Book)
+            })
+        })
     }
 
     /// Asks the bridge to look at the blueprint in `slot` again, so that it comes into the hand, when the hand holds the
@@ -4652,6 +4798,8 @@ impl App {
                 let delete = matches!(command, Some(Command::BlueprintDelete { .. }));
                 let copy = matches!(command, Some(Command::BlueprintSave { copy: true, .. }));
                 if copy {
+                    // A copy closes to the character's window, not to the book (see `page_back`).
+                    self.book_back = None;
                     self.hand_home();
                     let put = self.game.as_mut().and_then(|g| g.area.begin_copy());
                     if let Some(put) = put {
@@ -4668,8 +4816,12 @@ impl App {
                 } else if !delete && !copy {
                     self.blueprint_look(open.slot);
                 }
-                if back && self.blueprint_back {
-                    self.inventory.set_open(true);
+                // A page of a book goes back to its book, also by the window's own close button; else the character's
+                // window comes back as it did, unless that button closed it.
+                match self.book_back.clone() {
+                    Some(book) => self.book_request(book),
+                    None if back => self.back_to_character(),
+                    None => {}
                 }
                 log::info!("blueprint window: closed");
             }
@@ -4744,16 +4896,12 @@ impl App {
             .map(|(item, _)| item.clone());
         let Some(item) = item else { return false };
         let Some(kind) = game.planner_kind(&item) else { return false };
-        // A book has no window of this kind yet (BK2b): the step does nothing for it, as before.
-        if kind == unleashed_assets::building::PlannerKind::Book {
-            return false;
-        }
         let name = item.name().to_string();
         let Ok(slot) = i32::try_from(slot) else { return false };
-        if kind == unleashed_assets::building::PlannerKind::Blueprint {
-            self.blueprint_request(slot);
-        } else {
-            self.planner_request(slot, name);
+        match kind {
+            PlannerKind::Blueprint => self.blueprint_request(slot),
+            PlannerKind::Book => self.book_request(book_window::BookRef { slot, path: Vec::new(), names: Vec::new() }),
+            PlannerKind::Deconstruction | PlannerKind::Upgrade => self.planner_request(slot, name),
         }
         true
     }
@@ -4797,13 +4945,38 @@ impl App {
         self.script_at(screen);
     }
 
+    /// Puts the script's mouse over a part of the open book window (see `input_script::BookSpot`): the dialog's, the
+    /// question's or the window's. Logs an error, and the mouse stays, when there is no such part now.
+    fn script_book(&mut self, spot: input_script::BookSpot) {
+        let Some(open) = self.book.as_ref() else {
+            log::info!("script: error: no book window is open, so its part isn't under the mouse");
+            return;
+        };
+        let Some((size, scale)) = self.screen_scale() else { return };
+        let Some((rect, plane)) = book_spot_hit(open, spot).and_then(|hit| open.part_rect(hit, size, scale)) else {
+            log::info!("script: error: the book window has no {spot:?} now, so it isn't under the mouse");
+            return;
+        };
+        let place = match plane {
+            book_window::Plane::Window => open.window(size, scale),
+            book_window::Plane::Edit => planner_window::edit_place(size, scale),
+            book_window::Plane::Question => blueprint_window::confirm_place(size, scale),
+        };
+        self.script_at(blueprint_window::to_screen(place, rect));
+    }
+
     /// Asks the bridge for the window of the planner in `slot` (`pl_open`), whose item is `item`. The window opens with
     /// the answer for the request's number, as the blueprint's does.
     fn planner_request(&mut self, slot: i32, item: String) {
+        self.planner_request_at(slot, item, Vec::new());
+    }
+
+    /// Asks for the planner at `path` of the book in `slot` (`path` empty: the planner in the slot), as `planner_request`.
+    fn planner_request_at(&mut self, slot: i32, item: String, path: Vec<u32>) {
         let q = self.blueprint_next;
         self.blueprint_next += 1;
-        self.planner_ask = Some(PlannerAsk { q, item });
-        self.blueprint_send(Command::PlannerOpen { q, slot, path: Vec::new() });
+        self.planner_ask = Some(PlannerAsk { q, item, path: path.clone() });
+        self.blueprint_send(Command::PlannerOpen { q, slot, path });
     }
 
     /// The next request number, for a command whose answer is not waited for by a window (a change or a copy).
@@ -4816,11 +4989,18 @@ impl App {
     /// The planner window's share of a frame: an answer (`plw`) for the request opens the window (a missing planner opens
     /// nothing); one for the open window answers it, and a missing planner closes it.
     fn planner_frame(&mut self) {
-        // The window closes by itself when its slot no longer holds its planner (the character's window comes back).
-        if let (Some(open), Some(game)) = (self.planner.as_ref(), self.game.as_ref())
-            && !planner_window::slot_holds(&game.world.main_slots, open.slot, &open.item)
-        {
+        // The window closes by itself when its slot no longer holds its planner (the character's window comes back), or,
+        // for a page of a book, when the slot no longer holds the book. Such a window goes back to no book.
+        let gone = match (self.planner.as_ref(), self.game.as_ref()) {
+            (Some(open), Some(game)) if open.path.is_empty() => {
+                !planner_window::slot_holds(&game.world.main_slots, open.slot, &open.item)
+            }
+            (Some(open), Some(_)) => !self.slot_is_book(open.slot),
+            _ => false,
+        };
+        if gone {
             self.planner = None;
+            self.book_back = None;
             self.planner_back();
         }
         let Some(info) = self.game.as_mut().and_then(|g| g.planner_info.take()) else { return };
@@ -4829,10 +5009,12 @@ impl App {
         if self.planner_ask.as_ref().is_some_and(|ask| ask.q == info.q) {
             let Some(ask) = self.planner_ask.take() else { return };
             if info.missing {
+                self.page_missing();
                 return;
             }
             let slots = self.game.as_ref().map_or(0, |g| g.world.main_slots.len());
-            let open = planner_window::Open::new(*info, ask.item, u32::try_from(slots).unwrap_or(0));
+            let mut open = planner_window::Open::new(*info, ask.item, u32::try_from(slots).unwrap_or(0));
+            open.path = ask.path;
             self.planner_show(open);
             log::info!("{line}");
         } else if let Some(open) = self.planner.as_mut() {
@@ -4849,7 +5031,7 @@ impl App {
     /// Shows the planner window: the character's window and a chest's close first, as the blueprint's does (a window
     /// that replaces another keeps whether the character's comes back), and the other dialogs go.
     fn planner_show(&mut self, open: planner_window::Open) {
-        if self.blueprint.is_none() && self.planner.is_none() {
+        if self.blueprint.is_none() && self.planner.is_none() && self.book.is_none() && self.book_back.is_none() {
             self.blueprint_back = self.inventory.is_open();
             if self.chest_session.open_unit().is_some() || self.chest_screen().is_some() {
                 self.blueprint_back = false;
@@ -4861,6 +5043,7 @@ impl App {
         self.group = None;
         self.picker = None;
         self.blueprint = None;
+        self.book = None;
         self.planner = Some(open);
     }
 
@@ -4872,12 +5055,27 @@ impl App {
         }
     }
 
-    /// The character's window comes back after the planner window closes, when it was open before.
+    /// The planner window closed: a planner of a book goes back to its book (see `page_back`), else the character's
+    /// window comes back after it, when it was open before.
     fn planner_back(&mut self) {
+        log::info!("planner window: closed");
+        self.page_back();
+    }
+
+    /// A page window (a blueprint's or a planner's) closed, other than by its copy: the book it came from is asked for
+    /// again, and else the character's window comes back when it was open before.
+    fn page_back(&mut self) {
+        match self.book_back.clone() {
+            Some(book) => self.book_request(book),
+            None => self.back_to_character(),
+        }
+    }
+
+    /// The character's window comes back, when it was open before the window that hid it.
+    fn back_to_character(&mut self) {
         if self.blueprint_back {
             self.inventory.set_open(true);
         }
-        log::info!("planner window: closed");
     }
 
     /// A press in the planner window, with `button`: the window's outcome of it.
@@ -4920,6 +5118,8 @@ impl App {
                     self.blueprint_send(put);
                 }
                 self.blueprint_send(Command::PlannerCopy { q, slot, path });
+                // A copy closes to the character's window, not to the book (see `page_back`).
+                self.book_back = None;
                 self.planner_back();
             }
             PlannerOutcome::Delete => {
@@ -5064,9 +5264,437 @@ impl App {
         self.picker = Some(picker_open);
     }
 
+    /// Asks the bridge for the book at `book` (`bk_open`). The window opens with the answer for the request's number, as
+    /// the planner's does; the number is the window's from now on, until it closes.
+    fn book_request(&mut self, book: book_window::BookRef) {
+        let q = self.next_request();
+        self.book_ask = Some(BookAsk { q, book: book.clone() });
+        self.blueprint_send(Command::BookOpen { q, slot: book.slot, path: book.path });
+    }
+
+    /// The open book window asks for its book again, after a page went back into it: the window shows the answer. Nothing
+    /// without the window.
+    fn book_refresh(&mut self) {
+        if let Some(book) = self.book.as_ref().map(book_window::Open::book_ref) {
+            self.book_request(book);
+        }
+    }
+
+    /// A command of the open book window, for `outcome`, with a new request number: its answer is the window's (see
+    /// `book_window::command`). Nothing is sent for an outcome with no command.
+    fn book_command(&mut self, open: &book_window::Open, outcome: &BookOutcome) {
+        let q = self.next_request();
+        let Some(command) = book_window::command(outcome, q, open.slot, &open.path) else { return };
+        if let Some(ask) = self.book_ask.as_mut() {
+            ask.q = q;
+        }
+        self.blueprint_send(command);
+    }
+
+    /// Shows the book window: the character's window and a chest's close first, as the planner's does, unless the book
+    /// comes back from one of its pages (then the character's window waits for the book). The other windows go.
+    fn book_show(&mut self, open: book_window::Open) {
+        if self.blueprint.is_none() && self.planner.is_none() && self.book.is_none() && self.book_back.is_none() {
+            self.blueprint_back = self.inventory.is_open();
+            if self.chest_session.open_unit().is_some() || self.chest_screen().is_some() {
+                self.blueprint_back = false;
+                self.close_chest();
+            }
+            self.close_window();
+        }
+        self.request = None;
+        self.group = None;
+        self.picker = None;
+        self.blueprint = None;
+        self.planner = None;
+        self.book = Some(open);
+    }
+
+    /// The book window closed (its close button, Escape, E, its delete, its copy, or its book gone): the character's window
+    /// comes back, and the book is no longer asked for.
+    fn book_closed(&mut self) {
+        self.book = None;
+        self.book_ask = None;
+        self.book_back = None;
+        self.back_to_character();
+        log::info!("book: closed");
+    }
+
+    /// Drops the book window without a command (the character died, or a new session began).
+    fn end_book(&mut self) {
+        self.book_ask = None;
+        self.book_back = None;
+        if self.book.take().is_some() {
+            log::info!("book: closed");
+        }
+    }
+
+    /// A page window asked for came back missing or empty: the book it came from is asked for again, and else nothing.
+    fn page_missing(&mut self) {
+        if let Some(book) = self.book_back.clone() {
+            self.book_request(book);
+        }
+    }
+
+    /// The book window's share of a frame. The hand's page from the book is forgotten as soon as the library stack no longer
+    /// holds it. The window closes by itself when its slot no longer holds a book. An answer for its request opens the window
+    /// or answers the open one; a missing book opens nothing, and the character's window comes back. The hand's book is
+    /// looked at again after each answer for it, so that its page is shown.
+    fn book_frame(&mut self) {
+        let library =
+            self.game.as_ref().is_some_and(|g| book_window::library_holds(g.area.held.is_some(), g.area.slot));
+        if let Some(open) = self.book.as_mut()
+            && !library
+        {
+            open.hand_from = None;
+        }
+        if self.book.as_ref().is_some_and(|open| !self.slot_is_book(open.slot)) {
+            self.book_closed();
+            return;
+        }
+        let Some(info) = self.game.as_mut().and_then(|g| g.book_info.take()) else { return };
+        let Some(pending) = self.book_ask.clone() else { return };
+        if !book_window::answer_taken(Some(pending.q), info.q) {
+            return;
+        }
+        let info = *info;
+        let slot = info.slot;
+        if let Some(open) = self.book.as_mut() {
+            let same_slot = open.slot == slot;
+            if !open.answer(info) {
+                self.book_closed();
+                return;
+            }
+            if same_slot {
+                log::info!("{}", book_window::log_line(&open.info, &open.path, true));
+            }
+        } else if info.missing {
+            self.book_ask = None;
+            self.book_back = None;
+            self.back_to_character();
+            return;
+        } else {
+            let slots = self.game.as_ref().map_or(0, |g| g.world.main_slots.len());
+            let slots = u32::try_from(slots).unwrap_or(0);
+            let open = book_window::Open::new(info, pending.book.path, pending.book.names, slots, self.book_view);
+            log::info!("{}", book_window::log_line(&open.info, &open.path, false));
+            self.book_show(open);
+        }
+        if self.game.as_ref().is_some_and(|g| g.area.book && g.area.slot == slot) {
+            self.blueprint_send(Command::BlueprintLook { slot });
+        }
+    }
+
+    /// The screen's size and the window's scale, when both are there.
+    fn screen_scale(&self) -> Option<((u32, u32), f64)> {
+        let renderer = self.renderer.as_ref()?;
+        let window = self.window.as_ref()?;
+        Some((renderer.size(), window.scale_factor()))
+    }
+
+    /// Whether the book window has a field the keyboard is in, so that the keys are its text.
+    fn book_typing(&self) -> bool {
+        self.book.as_ref().is_some_and(|open| open.typing())
+    }
+
+    /// Whether the book window's dialog is open (its icons are picked from the signal picker).
+    fn book_dialog_open(&self) -> bool {
+        self.book.as_ref().is_some_and(|open| open.edit.is_some())
+    }
+
+    /// The book window's hit at a screen point, for the window as it is drawn.
+    fn book_hit(&self, point: (f64, f64)) -> Option<book_window::Hit> {
+        let open = self.book.as_ref()?;
+        let (size, scale) = self.screen_scale()?;
+        open.hit(point, size, scale)
+    }
+
+    /// What the hand is to the book window's clicks (see `book_window::hand_item`).
+    fn book_hand(&self) -> book_window::HandItem {
+        let Some(game) = self.game.as_ref() else { return book_window::HandItem::Empty };
+        let library = book_window::library_holds(game.area.held.is_some(), game.area.slot);
+        let planner = game.planner_slot().map(|(_, slot)| slot);
+        book_window::hand_item(library, planner, game.hand.item.is_some() || game.area.held.is_some())
+    }
+
+    /// The planner kind of the item in main slot `n` (from 1), if it is a blueprint, planner or book.
+    fn main_planner_kind(&self, n: u32) -> Option<PlannerKind> {
+        let game = self.game.as_ref()?;
+        let (item, _) = game.world.main_slots.get((n as usize).checked_sub(1)?)?.as_ref()?;
+        game.planner_kind(item)
+    }
+
+    /// A press in the book window, with `button`: the window's outcome of it.
+    fn book_press(&mut self, button: MouseButton) {
+        let Some(mut open) = self.book.take() else { return };
+        let point = (self.cursor.x, self.cursor.y);
+        let Some((size, scale)) = self.screen_scale() else {
+            self.book = Some(open);
+            return;
+        };
+        let hit = open.hit(point, size, scale);
+        let hand = self.book_hand();
+        let outcome = open.press(hit, button, self.modifiers, hand);
+        self.book_outcome(open, outcome, button);
+    }
+
+    /// The cycle keys: the active page moves on by `step`, as the window's own `cycle` has it.
+    fn book_cycle(&mut self, step: i32) {
+        if let Some(open) = self.book.take() {
+            let outcome = open.cycle(step);
+            self.book_outcome(open, outcome, MouseButton::Left);
+        }
+    }
+
+    /// The book window's share of an input, while it is open: the mouse presses; the cycle keys turn the pages and the
+    /// plain wheel scrolls the places; Escape and Enter go to the window (its dialog or question); E closes the window
+    /// (unless a field types); and Q puts the page in the hand back into its place in the book.
+    fn book_take(&mut self, input: Input, mods: Mods) {
+        // The cycle keys turn the pages whatever they are bound to (by default, Shift with the wheel).
+        let forwards = self.keybinds.pressed(Control::CycleBlueprintForwards, input, mods);
+        let backwards = self.keybinds.pressed(Control::CycleBlueprintBackwards, input, mods);
+        if forwards || backwards {
+            self.book_cycle(if forwards { 1 } else { -1 });
+            return;
+        }
+        match input {
+            Input::Mouse(button) => self.book_press(button),
+            Input::WheelUp | Input::WheelDown => {
+                // Wheel up is negative for the window's scroll (see `book_window::Open::wheel`).
+                let steps = -request::notch(input == Input::WheelDown);
+                let over = self
+                    .book_hit((self.cursor.x, self.cursor.y))
+                    .is_some_and(|hit| !matches!(hit, book_window::Hit::Main(_)));
+                if let Some((size, scale)) = self.screen_scale().filter(|_| over)
+                    && let Some(open) = self.book.as_mut()
+                {
+                    open.wheel(steps, size, scale);
+                }
+            }
+            Input::Key(KeyCode::Escape) => {
+                if let Some(mut open) = self.book.take() {
+                    let outcome = open.escape();
+                    self.book_outcome(open, outcome, MouseButton::Left);
+                }
+            }
+            Input::Key(KeyCode::Enter | KeyCode::NumpadEnter) => {
+                if let Some(mut open) = self.book.take() {
+                    let outcome = open.enter();
+                    self.book_outcome(open, outcome, MouseButton::Left);
+                }
+            }
+            Input::Key(_) if self.keybinds.pressed(Control::ClearCursor, input, mods) && !self.book_typing() => {
+                self.book_put_away();
+            }
+            Input::Key(_) if self.keybinds.pressed(Control::OpenCharacter, input, mods) && !self.book_typing() => {
+                self.book_closed();
+            }
+            _ => {}
+        }
+    }
+
+    /// Q in the book window: the page in the hand goes back into its place in the book, as the area hand lets go of the
+    /// library stack. The book is shown anew after it.
+    fn book_put_away(&mut self) {
+        let Some(game) = self.game.as_mut() else { return };
+        if game.area.held.is_none() || game.area.slot > 0 {
+            return;
+        }
+        if let Some(command) = game.area.put_away() {
+            self.blueprint_send(command);
+            self.book_put_sent();
+        }
+    }
+
+    /// A page went back into a book (or into a main slot) by a command outside the window's own: the window forgets the
+    /// place the hand took it from, and shows its book anew.
+    fn book_put_sent(&mut self) {
+        if let Some(open) = self.book.as_mut() {
+            open.hand_from = None;
+        }
+        self.book_refresh();
+    }
+
+    /// A left click on an empty main slot with a kept library stack in the hand puts the stack there (`BlueprintPut` with
+    /// `to`) and empties the hand. True when the click was that.
+    fn library_to_slot(&mut self, slot: u32) -> bool {
+        let empty = self.game.as_ref().is_some_and(|g| {
+            (slot as usize).checked_sub(1).and_then(|i| g.world.main_slots.get(i)).is_some_and(Option::is_none)
+        });
+        let Some(game) = self.game.as_mut() else { return false };
+        if !empty || !game.area.keep || game.area.slot != -1 || game.area.held.is_none() {
+            return false;
+        }
+        game.area.forget();
+        game.hand.clear();
+        game.cancel_hand_wait();
+        self.blueprint_send(Command::BlueprintPut { to: Some(slot) });
+        self.book_put_sent();
+        true
+    }
+
+    /// What the book window does with its outcome (see `book_window::Outcome`). `button` is the press that made it.
+    fn book_outcome(&mut self, mut open: book_window::Open, outcome: BookOutcome, button: MouseButton) {
+        match outcome {
+            BookOutcome::Nothing => self.book = Some(open),
+            BookOutcome::Close => self.book_closed(),
+            BookOutcome::Main(n) => {
+                self.book = Some(open);
+                self.window_slot(button, (Role::Main, n));
+            }
+            BookOutcome::MoveIn(n) => {
+                // A blueprint, planner or book from the inventory goes into the book's first empty place; other items stay.
+                if self.main_planner_kind(n).is_some() {
+                    self.book_command(&open, &BookOutcome::Put { place: 0, from: n as i32 });
+                }
+                self.book = Some(open);
+            }
+            BookOutcome::Take(page, how) => {
+                // A page to the hand: the hand's item goes home, and the library stack is held as a copy, which the answer
+                // makes into the page's tool or blueprint.
+                if how == BookTake::Hand {
+                    self.hand_home();
+                    let put = self.game.as_mut().and_then(|g| g.area.begin_copy());
+                    if let Some(put) = put {
+                        self.blueprint_send(put);
+                    }
+                }
+                self.book_command(&open, &BookOutcome::Take(page, how));
+                self.book = Some(open);
+            }
+            BookOutcome::OpenPage(path, item) => self.book_open_page(open, path, &item),
+            BookOutcome::Put { place, from } => {
+                self.book_command(&open, &BookOutcome::Put { place, from });
+                open.hand_from = None;
+                self.book = Some(open);
+            }
+            BookOutcome::Refused => {
+                self.book_refused();
+                self.book = Some(open);
+            }
+            BookOutcome::Page(step) => {
+                self.book_command(&open, &BookOutcome::Page(step));
+                self.book = Some(open);
+            }
+            BookOutcome::Copy => {
+                // The copy goes into the hand as the planners' does, and the window closes to the character's.
+                self.hand_home();
+                let put = self.game.as_mut().and_then(|g| g.area.begin_planner_copy(Tool::Book));
+                if let Some(put) = put {
+                    self.blueprint_send(put);
+                }
+                self.book_command(&open, &BookOutcome::Copy);
+                self.book_closed();
+            }
+            BookOutcome::Delete => {
+                self.book_command(&open, &BookOutcome::Delete);
+                self.book_closed();
+            }
+            BookOutcome::Label { name, text, icons } => {
+                self.book_command(&open, &BookOutcome::Label { name, text, icons });
+                self.book = Some(open);
+            }
+            BookOutcome::Pick(index) => {
+                self.book = Some(open);
+                self.book_icon_picker(index);
+            }
+            BookOutcome::View(view) => {
+                self.book_view = view;
+                self.book = Some(open);
+            }
+        }
+    }
+
+    /// A right click on a page: its own window opens, for a blueprint, a planner or a book (with the path of the page). The
+    /// book window goes meanwhile, and the page's window goes back to this book when it closes (see `page_back`). A page
+    /// that is no planner opens nothing.
+    fn book_open_page(&mut self, open: book_window::Open, path: Vec<u32>, item: &str) {
+        let kind = self.game.as_ref().and_then(|g| g.planner_kind(&ItemId::normal(item)));
+        let slot = open.slot;
+        let back = open.book_ref();
+        match kind {
+            Some(PlannerKind::Blueprint) => {
+                self.book_back = Some(back);
+                self.blueprint_request_at(slot, path);
+            }
+            Some(PlannerKind::Deconstruction | PlannerKind::Upgrade) => {
+                self.book_back = Some(back);
+                self.planner_request_at(slot, item.to_string(), path);
+            }
+            Some(PlannerKind::Book) => {
+                let names = open.child_names();
+                self.book_back = Some(back);
+                self.book_request(book_window::BookRef { slot, path, names });
+            }
+            None => self.book = Some(open),
+        }
+    }
+
+    /// Opens the signal picker for the book dialog's icon `index`, with the icon's signal chosen.
+    fn book_icon_picker(&mut self, index: u32) {
+        let Some(edit) = self.book.as_ref().and_then(|open| open.edit.as_ref()) else { return };
+        let chosen =
+            edit.icons.iter().find(|i| i.index == index).map(|i| unleashed_assets::gui::signal_key(&i.kind, &i.name));
+        let items = &self.picker_items[picker::Source::Signals.index()];
+        self.picker = Some(picker::Open::new(picker::Source::Signals, 0, index, chosen.as_deref(), items));
+    }
+
+    /// Sets the book dialog's icon `index` to the signal `key` (`kind/NAME`).
+    fn book_set_icon(&mut self, index: u32, key: &str) {
+        let Some((kind, name)) = unleashed_assets::gui::signal_parts(key) else { return };
+        let icon = BlueprintIcon { index, kind: kind.into(), name: name.into(), quality: "normal".into() };
+        if let Some(open) = self.book.as_mut() {
+            open.set_icon(index, Some(icon));
+        }
+    }
+
+    /// The notice for a thing no place of the book takes: "Only Blueprints can be inserted here, not Iron plate." (the
+    /// locale's words, with the hand's item's name).
+    fn book_refused(&mut self) {
+        let text = self
+            .game
+            .as_ref()
+            .and_then(|g| {
+                let words = g.words()?;
+                let item = g.hand.item.as_ref().map_or_else(String::new, |item| words.item(item.name()).to_string());
+                let kinds = words.ui("gui-blueprint-book", "blueprints");
+                let text = words.ui("inventory-restriction", "cant-insert-into-restricted-slot");
+                Some(text.replace("__1__", kinds).replace("__2__", &item))
+            })
+            .unwrap_or_default();
+        self.notice = Some(ui::Notice::new(text, (self.cursor.x, self.cursor.y), Instant::now()));
+    }
+
+    /// The tooltip of the book window's part under the mouse: its picker's cell while the picker is open, else the window's
+    /// own (see `book_window::Open::tip_subject`), over the part's rectangle (a main slot as the character's window shows it).
+    fn book_target(&self, mouse: (f64, f64)) -> Option<tooltip::Target> {
+        if self.picker.is_some() {
+            return self.picker_target(mouse);
+        }
+        let open = self.book.as_ref()?;
+        let game = self.game.as_ref()?;
+        let words = game.words()?;
+        let (size, scale) = self.screen_scale()?;
+        let hit = open.hit(mouse, size, scale)?;
+        let main = matches!(hit, book_window::Hit::Main(_));
+        // As in the character's window, the slots have no box while the hand holds something.
+        if main && game.hand.item.is_some() {
+            return None;
+        }
+        let subject = open.tip_subject(hit, words, &game.world.main_slots)?;
+        let rect = open.hit_rect(hit, size, scale)?;
+        let place = open.window(size, scale);
+        let shift = if main { 0.0 } else { tooltip::SLOT_SHIFT * scale };
+        Some(tooltip::Target { subject, anchor: blueprint_window::to_screen(place, rect), shift })
+    }
+
     /// Whether a dialog (the "Set request" or the group one) is open.
     fn dialog_open(&self) -> bool {
-        self.request.is_some() || self.group.is_some() || self.blueprint.is_some() || self.planner.is_some()
+        self.request.is_some()
+            || self.group.is_some()
+            || self.blueprint.is_some()
+            || self.planner.is_some()
+            || self.book.is_some()
     }
 
     /// Whether an open dialog has a field the keyboard is in, so that typed text goes to it.
@@ -5075,6 +5703,7 @@ impl App {
             || self.group.as_ref().is_some_and(|g| g.focus.is_some())
             || self.blueprint.as_ref().is_some_and(|b| b.typing())
             || self.planner.as_ref().is_some_and(|p| p.typing())
+            || self.book_typing()
     }
 
     /// The open dialogs' share of a mouse button, wheel or key (see [`dialog_route`]). While a dialog is open it has the
@@ -5111,6 +5740,10 @@ impl App {
         }
         if self.planner.is_some() {
             self.planner_take(input, mods);
+            return;
+        }
+        if self.book.is_some() {
+            self.book_take(input, mods);
             return;
         }
         match input {
@@ -5179,6 +5812,8 @@ impl App {
                 open.backspace();
             } else if let Some(open) = self.planner.as_mut() {
                 open.backspace();
+            } else if let Some(open) = self.book.as_mut() {
+                open.backspace();
             } else if let Some(open) = self.request.as_mut() {
                 open.backspace();
             } else if let Some(open) = self.group.as_mut() {
@@ -5201,6 +5836,9 @@ impl App {
             return open.typed(typed);
         }
         if let Some(open) = self.planner.as_mut() {
+            return open.typed(typed);
+        }
+        if let Some(open) = self.book.as_mut() {
             return open.typed(typed);
         }
         if let Some(open) = self.request.as_mut() {
@@ -6010,6 +6648,15 @@ impl App {
                 return;
             }
         }
+        // A left click on an empty main slot puts a kept library stack there, as a page taken out of a book is (see
+        // `library_to_slot`).
+        if button == quickbar::Button::Left
+            && with == inventory::Modifiers::None
+            && at.0 == Role::Main
+            && self.library_to_slot(at.1)
+        {
+            return;
+        }
         // The open chest's screen, while its window is shown: its slots, its unit and its limit.
         let chest = self.chest_screen();
         let chest_list: Vec<Slot> = match (chest, self.game.as_ref()) {
@@ -6756,8 +7403,8 @@ fn main() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::planner_spot_hit;
-    use crate::{input_script, planner_window};
+    use super::{book_spot_hit, planner_spot_hit};
+    use crate::{book_window, input_script, planner_window};
     use unleashed_protocol::{DeconstructionPlan, ItemId, PlannerBody, PlannerInfo, TileMode};
 
     /// A deconstruction planner's window with no filters, its dialog shut or open (`dialog`), its tab and list as given.
@@ -6809,6 +7456,57 @@ mod tests {
         assert_eq!(planner_spot_hit(&dialog, Spot::Icon(4)), Some(Hit::EditIcon(4)));
         assert_eq!(planner_spot_hit(&dialog, Spot::Pencil), None, "the header is the window's, not the dialog's");
         assert_eq!(planner_spot_hit(&dialog, Spot::Main(1)), None);
+    }
+
+    #[test]
+    fn a_book_script_step_names_the_parts_the_window_has_now() {
+        use book_window::{HandItem, Hit, View};
+        use input_script::BookSpot as Spot;
+        use unleashed_protocol::{BookPage, BookPart};
+        use winit::event::MouseButton;
+        use winit::keyboard::ModifiersState;
+        let info = BookPart {
+            slot: 2,
+            name: "Book".into(),
+            size: 1,
+            pages: vec![BookPage { place: 1, item: "iron-plate".into(), set: true, ..BookPage::default() }],
+            ..BookPart::default()
+        };
+        let mut window = book_window::Open::new(info, Vec::new(), Vec::new(), 90, View::List);
+        assert_eq!(book_spot_hit(&window, Spot::Pencil), Some(Hit::Pencil));
+        assert_eq!(book_spot_hit(&window, Spot::Page(1)), Some(Hit::Place(1)));
+        assert_eq!(book_spot_hit(&window, Spot::Main(90)), Some(Hit::Main(90)));
+        assert_eq!(book_spot_hit(&window, Spot::Grid), Some(Hit::View(View::Grid)));
+        assert_eq!(book_spot_hit(&window, Spot::Name), Some(Hit::Name));
+        assert_eq!(book_spot_hit(&window, Spot::Text), None, "the dialog is shut");
+        assert_eq!(book_spot_hit(&window, Spot::Back), None, "the question is not asked");
+        // The dialog: its own parts, and none of the window's.
+        window.press(Some(Hit::Pencil), MouseButton::Left, ModifiersState::empty(), HandItem::Empty);
+        assert_eq!(book_spot_hit(&window, Spot::Name), Some(Hit::EditName));
+        assert_eq!(book_spot_hit(&window, Spot::Text), Some(Hit::EditText));
+        assert_eq!(book_spot_hit(&window, Spot::Icon(2)), Some(Hit::EditIcon(2)));
+        assert_eq!(book_spot_hit(&window, Spot::Confirm), Some(Hit::Confirm));
+        assert_eq!(book_spot_hit(&window, Spot::Close), Some(Hit::EditClose));
+        assert_eq!(book_spot_hit(&window, Spot::Page(1)), None, "the places are under the dialog");
+        window.escape();
+        // The question: its two buttons, and the header's delete is the question's delete.
+        window.press(Some(Hit::Delete), MouseButton::Left, ModifiersState::empty(), HandItem::Empty);
+        assert_eq!(book_spot_hit(&window, Spot::Delete), Some(Hit::DeleteBook));
+        assert_eq!(book_spot_hit(&window, Spot::Back), Some(Hit::Back));
+        assert_eq!(book_spot_hit(&window, Spot::Copy), None, "the question is over the window");
+    }
+
+    #[test]
+    fn the_hand_of_the_book_window_and_the_slot_of_its_book_are_read_from_the_game() {
+        use book_window::HandItem;
+        // A page of the library stack is the hand's, whatever the main slots hold.
+        assert_eq!(book_window::hand_item(true, None, true), HandItem::Planner(-1));
+        assert_eq!(book_window::hand_item(false, None, false), HandItem::Empty);
+        let main = vec![Some((ItemId::normal("blueprint-book"), 1)), None];
+        let is_book = |item: &ItemId| item.name() == "blueprint-book";
+        assert!(book_window::slot_holds_book(&main, 1, is_book));
+        assert!(!book_window::slot_holds_book(&main, 2, is_book));
+        assert_eq!(book_window::slot_item(&main, 1).map(ItemId::name), Some("blueprint-book"));
     }
 
     #[test]

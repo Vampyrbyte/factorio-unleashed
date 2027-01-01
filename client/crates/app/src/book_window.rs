@@ -7,7 +7,7 @@
 
 use unleashed_assets::gui::{FontStyle, GuiDb, Look, signal_key};
 use unleashed_assets::{Layer, Words};
-use unleashed_protocol::{BlueprintIcon, BookPage, BookPart, BookTake, ItemId, Role};
+use unleashed_protocol::{BlueprintIcon, BookPage, BookPart, BookTake, Command, ItemId, Role};
 use unleashed_render::{Renderer, UiQuad};
 use winit::event::MouseButton;
 use winit::keyboard::ModifiersState;
@@ -19,6 +19,7 @@ use crate::blueprint_window::{
 };
 use crate::hand::{HandStack, Slot};
 use crate::inventory::{self, SlotDraw, TITLE_COLOUR};
+use crate::keybinds::{Binding, Control, Input, Keybinds};
 use crate::planner_window::{
     self, EDIT_CLOSE, EDIT_CONFIRM, EDIT_DESCRIPTION_MIDDLE, EDIT_HEIGHT, EDIT_ICON_MIDDLE, EDIT_LABEL_X, EDIT_NAME,
     EDIT_NAME_MIDDLE, EDIT_PANEL, EDIT_PICTURE, EDIT_TEXT, EDIT_TITLE_MIDDLE, EDIT_WIDTH, Edit, Focus, ICONS,
@@ -96,8 +97,9 @@ const SEPARATOR: [f32; 4] = [0.0, 0.0, 0.0, 0.5];
 const HAND_PICTURE: f64 = 32.0;
 /// The height of a line's name as a press takes it (its text's height).
 const NAME_HEIGHT: f64 = 20.0;
-/// The word for the modifier in the hint, in `[control-keys]`.
-const SHIFT_KEY: &str = "shift";
+/// The `[gui-blueprint-book]` placeholders of the hint for the two cycle keys, and the control names they stand for.
+const FORWARDS_PLACEHOLDER: &str = "__CONTROL__cycle-blueprint-forwards__";
+const BACKWARDS_PLACEHOLDER: &str = "__CONTROL__cycle-blueprint-backwards__";
 /// The width the blueprint window's big icons are scaled against (32 units, as its icons' scale reads them).
 const ICON_UNITS: f64 = 32.0;
 
@@ -201,6 +203,9 @@ pub struct Open {
     /// The book's path: the places down to it from the main slot, the outermost book's first (empty for the book in
     /// the slot itself).
     pub path: Vec<u32>,
+    /// The names of the books above this one in the path, the outermost first, as the windows were opened one from
+    /// another (see [`BookRef`]). Empty names are shown as unnamed.
+    pub names: Vec<String>,
     pub info: BookPart,
     /// The character's number of main slots.
     pub slots: u32,
@@ -217,6 +222,121 @@ pub struct Open {
     pub name_w: f64,
 }
 
+/// A book as the client asks for it again: its main slot, its path and the names of the books above it (see
+/// [`Open::names`]). A page window goes back to its book with one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BookRef {
+    pub slot: i32,
+    pub path: Vec<u32>,
+    pub names: Vec<String>,
+}
+
+/// The names of the two cycle keys as the hint shows them, each as its binding's words (see [`binding_text`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CycleKeys {
+    pub forwards: String,
+    pub backwards: String,
+}
+
+impl CycleKeys {
+    /// The two cycle controls' first bindings from `keybinds`, in the game's words.
+    pub fn of(keybinds: &Keybinds, words: &Words) -> Self {
+        let name = |control: Control| {
+            keybinds
+                .bindings(control)
+                .first()
+                .map_or_else(String::new, |b| binding_text(b, |key| words.ui("control-keys", key).to_string()))
+        };
+        Self { forwards: name(Control::CycleBlueprintForwards), backwards: name(Control::CycleBlueprintBackwards) }
+    }
+}
+
+/// A binding in the game's words, as the hint shows a control's keys: the modifiers, then the input, joined by `+`. The
+/// wheel and the mouse buttons are `[control-keys]` words; `word` gives them.
+pub fn binding_text(binding: &Binding, word: impl Fn(&str) -> String) -> String {
+    let mut parts = Vec::new();
+    for (on, key) in [(binding.mods.shift, "shift"), (binding.mods.control, "control"), (binding.mods.alt, "alt")] {
+        if on {
+            parts.push(word(key));
+        }
+    }
+    parts.push(match binding.input {
+        Input::WheelUp => word("mouse-wheel-up"),
+        Input::WheelDown => word("mouse-wheel-down"),
+        Input::Mouse(MouseButton::Left) => word("mouse-button-1"),
+        Input::Mouse(MouseButton::Right) => word("mouse-button-2"),
+        Input::Mouse(MouseButton::Middle) => word("mouse-button-3"),
+        Input::Mouse(other) => format!("{other:?}"),
+        Input::Alt => word("alt"),
+        Input::Key(key) => {
+            let name = format!("{key:?}");
+            name.strip_prefix("Key").or_else(|| name.strip_prefix("Digit")).unwrap_or(&name).to_string()
+        }
+    });
+    parts.join(" + ")
+}
+
+/// Whether a window of the book's answers is the one waited for: the request number `pending` (the last one the window
+/// sent) is the answer's `q`. Answers of older requests are dropped.
+pub fn answer_taken(pending: Option<u32>, q: u32) -> bool {
+    pending == Some(q)
+}
+
+/// The item in main slot `slot` (from 1), if it holds one.
+pub fn slot_item(main: &[Slot], slot: i32) -> Option<&ItemId> {
+    let index = usize::try_from(slot.checked_sub(1)?).ok()?;
+    main.get(index)?.as_ref().map(|(item, _)| item)
+}
+
+/// Whether the main slot `slot` holds a book, by `is_book` for its item. A window of a book closes when it doesn't.
+pub fn slot_holds_book(main: &[Slot], slot: i32, is_book: impl Fn(&ItemId) -> bool) -> bool {
+    slot_item(main, slot).is_some_and(is_book)
+}
+
+/// Whether the hand holds a page of the library stack that a book window's clicks can use: the library stack holds it
+/// when the area hand holds something there (`held`, in slot `area_slot`). Its page goes back to its book when it is
+/// built, taken or put away, so the window's "from" place is forgotten then (see `Open::hand_from`).
+pub fn library_holds(held: bool, area_slot: i32) -> bool {
+    held && area_slot == -1
+}
+
+/// What the hand is to a book window's clicks (see [`HandItem`]): a page of the library stack, a planner or book from a
+/// main slot (`planner_slot`), anything else, or nothing. `library` is [`library_holds`], `hand_holds` whether the
+/// character's hand or the area hand holds an item.
+pub fn hand_item(library: bool, planner_slot: Option<i32>, hand_holds: bool) -> HandItem {
+    match (library, planner_slot, hand_holds) {
+        (true, _, _) => HandItem::Planner(-1),
+        (false, Some(slot), _) => HandItem::Planner(slot),
+        (false, None, true) => HandItem::Other,
+        (false, None, false) => HandItem::Empty,
+    }
+}
+
+/// The bridge command a window's outcome sends, for the request `q` of the book at `slot` and `path` (see [`Outcome`]).
+/// None for the outcomes that send none, and for those the caller sends itself (the page's window, the picker, the
+/// notice, the cycle of the hand, the copy's hand). A page's path is its book's path and its place.
+pub fn command(outcome: &Outcome, q: u32, slot: i32, path: &[u32]) -> Option<Command> {
+    let path = path.to_vec();
+    Some(match outcome {
+        Outcome::Take(page, how) => Command::BookTake { q, slot, path: page.clone(), how: *how },
+        Outcome::Put { place, from } => Command::BookPut { q, slot, path, place: *place, from: *from },
+        Outcome::Page(step) => Command::BookPage { q: Some(q), slot, path, step: *step },
+        Outcome::Label { name, text, icons } => {
+            Command::BookLabel { q, slot, path, name: name.clone(), text: text.clone(), icons: icons.clone() }
+        }
+        Outcome::Copy => Command::PlannerCopy { q, slot, path },
+        Outcome::Delete => Command::BlueprintDelete { slot, path },
+        _ => return None,
+    })
+}
+
+/// The line the window writes for its book (`book: open|now slot S path P, N pages, active A`): `now` for an answer
+/// that changes the open window. The path is the book's path (`[]` for the book in the slot itself).
+pub fn log_line(info: &BookPart, path: &[u32], now: bool) -> String {
+    let word = if now { "now" } else { "open" };
+    format!("book: {word} slot {} path {path:?}, {} pages, active {}", info.slot, info.pages.len(), info.active)
+}
+
 /// The window's measured layout for a screen: its place, its height, its rows, the rows in view and the scroll.
 #[derive(Clone, Copy, Debug)]
 struct Frame {
@@ -229,12 +349,13 @@ struct Frame {
 }
 
 impl Open {
-    /// The window for the book `info` at `path` (empty for the book in its slot), with the character's `slots` main slots
-    /// and the `view` the book was last shown in. Nothing is asked and nothing is open.
-    pub fn new(info: BookPart, path: Vec<u32>, slots: u32, view: View) -> Self {
+    /// The window for the book `info` at `path` (empty for the book in its slot), whose books above are `names`, with the
+    /// character's `slots` main slots and the `view` the book was last shown in. Nothing is asked and nothing is open.
+    pub fn new(info: BookPart, path: Vec<u32>, names: Vec<String>, slots: u32, view: View) -> Self {
         Self {
             slot: info.slot,
             path,
+            names,
             info,
             slots,
             view,
@@ -281,6 +402,18 @@ impl Open {
         } else {
             self.info.name.clone()
         }
+    }
+
+    /// The book this window shows, as a reference to ask for it again (see [`BookRef`]).
+    pub fn book_ref(&self) -> BookRef {
+        BookRef { slot: self.slot, path: self.path.clone(), names: self.names.clone() }
+    }
+
+    /// The names of the books above a page of this book, which is this book's own name after the ones above.
+    pub fn child_names(&self) -> Vec<String> {
+        let mut names = self.names.clone();
+        names.push(self.info.name.clone());
+        names
     }
 
     /// Measures the last line's name into `name_w` (interface pixels). The window calls this before each drawing.
@@ -719,12 +852,6 @@ impl Open {
             edit.icons.sort_by_key(|i| i.index);
         }
     }
-
-    /// The place the hand's page came from, which the window shows the hand over (see [`Open::hand_from`]): set by a
-    /// take to the hand, cleared by a put.
-    pub fn hand_place(&self) -> Option<u32> {
-        self.hand_from
-    }
 }
 
 /// The window's width for a view.
@@ -834,12 +961,10 @@ fn question_hit(p: (f64, f64)) -> Option<Hit> {
     }
 }
 
-/// The hint's text: the game's "Use __1__Mouse wheel__ to change active blueprint." with the modifier's word (`shift`, the
-/// game's word for Shift) in front of the wheel, and the control styling taken out.
-pub fn hint_from(raw: &str, shift: &str) -> String {
-    raw.replace("__CONTROL_STYLE_BEGIN__", "")
-        .replace("__CONTROL_STYLE_END__", "")
-        .replace("__1__", &format!("{shift} + "))
+/// The hint's text: the game's "Use __CONTROL__...__ and __CONTROL__...__ to change active blueprint.", with the two cycle
+/// keys' words in their places (see [`CycleKeys`]).
+pub fn hint_from(raw: &str, keys: &CycleKeys) -> String {
+    raw.replace(FORWARDS_PLACEHOLDER, &keys.forwards).replace(BACKWARDS_PLACEHOLDER, &keys.backwards)
 }
 
 /// The part of a text that fits in `width`, with `…` at its end when it is cut. `measure` gives a text's width.
@@ -945,7 +1070,15 @@ impl<'a> Paint<'a, '_> {
 
     /// The window: its frame, title, close button, the character's slots, the header, the picture and its lines, the hint
     /// and the view buttons, and the pages.
-    fn window(&mut self, open: &Open, frame: &Frame, book: &'a [Layer], main: &'a [Slot], stack: Option<HandStack>) {
+    fn window(
+        &mut self,
+        open: &Open,
+        frame: &Frame,
+        book: &'a [Layer],
+        main: &'a [Slot],
+        stack: Option<HandStack>,
+        keys: &CycleKeys,
+    ) {
         let gui = self.gui;
         let s = self.place.1;
         let width = width_of(frame.view);
@@ -974,7 +1107,7 @@ impl<'a> Paint<'a, '_> {
         self.main_slots(open, main, stack);
         self.header(width, &title);
         self.picture(open, book);
-        self.hint(open, width);
+        self.hint(open, width, keys);
         self.places(open, frame);
     }
 
@@ -1044,7 +1177,10 @@ impl<'a> Paint<'a, '_> {
         let character = format!("{}: {}", self.words.ui("gui", "inventory"), self.words.ui("gui", "character"));
         let unnamed = self.words.ui("gui-blueprint-book", "unnamed-blueprint-book").to_string();
         let mut lines: Vec<(String, bool)> = vec![(character, false)];
-        lines.extend((0..open.path.len()).map(|_| (unnamed.clone(), false)));
+        lines.extend((0..open.path.len()).map(|i| {
+            let name = open.names.get(i).map_or("", String::as_str);
+            (if name.is_empty() { unnamed.clone() } else { name.to_string() }, false)
+        }));
         lines.push((open.last_name(self.words), true));
         if let Some(font) = gui.fonts.get("default") {
             for (depth, (text, is_last)) in lines.iter().enumerate() {
@@ -1063,12 +1199,11 @@ impl<'a> Paint<'a, '_> {
     }
 
     /// The hint's line and the three view buttons, the chosen one selected.
-    fn hint(&mut self, open: &Open, width: f64) {
+    fn hint(&mut self, open: &Open, width: f64, keys: &CycleKeys) {
         let gui = self.gui;
         if let Some(font) = gui.fonts.get("default") {
-            let raw = self.words.ui("gui-blueprint-book", "scroll-to-change-active-specific");
-            let shift = self.words.ui("control-keys", SHIFT_KEY);
-            let text = hint_from(raw, shift);
+            let raw = self.words.ui("gui-blueprint-book", "scroll-to-change-active");
+            let text = hint_from(raw, keys);
             self.text(font, [CONTENT_X, VIEW_MIDDLE], Align::Left, WHITE, &text);
         }
         for (view, from_right) in VIEWS {
@@ -1303,7 +1438,8 @@ static NO_SLOT: Slot = None;
 
 /// Draws the book's window, and its dialog when it is open, and its question when it asks, into `out`. `book` is the book's
 /// item's picture (its layers), `main` the character's main inventory and `stack` the stack the hand has taken out of it.
-/// `screen` and `ui_scale` are the ones the window is placed by (see [`Open::window`]), and `hit` is what the mouse is over.
+/// `keys` are the cycle keys the hint names. `screen` and `ui_scale` are the ones the window is placed by (see
+/// [`Open::window`]), and `hit` is what the mouse is over.
 #[allow(clippy::too_many_arguments)]
 pub fn draw<'a>(
     ui: &mut Ui,
@@ -1314,6 +1450,7 @@ pub fn draw<'a>(
     book: &'a [Layer],
     main: &'a [Slot],
     stack: Option<HandStack>,
+    keys: &CycleKeys,
     screen: (u32, u32),
     ui_scale: f64,
     hit: Option<Hit>,
@@ -1331,7 +1468,7 @@ pub fn draw<'a>(
             glow: None,
             hit,
         };
-        paint.window(open, &frame, book, main, stack);
+        paint.window(open, &frame, book, main, stack, keys);
         paint.glow
     };
     if let Some(edit) = &open.edit {
@@ -1370,6 +1507,7 @@ pub fn draw<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::keybinds::Mods;
 
     /// The test screen: 1856 by 1016 at scale 1, as the game's measures are.
     const SCREEN: (u32, u32) = (1856, 1016);
@@ -1390,7 +1528,7 @@ mod tests {
     /// A book window of the given pages (three, places 1 to 3, with a gap at 2 when `gap`) in the list.
     fn open(view: View) -> Open {
         let pages = vec![page(1, "transport-belt", "Belts"), page(3, "iron-chest", "")];
-        Open::new(book(pages, 3, 1), Vec::new(), 90, view)
+        Open::new(book(pages, 3, 1), Vec::new(), Vec::new(), 90, view)
     }
 
     fn none() -> ModifiersState {
@@ -1434,7 +1572,7 @@ mod tests {
     /// A book of `n` pages (places 1 to `n`, all with an item) in `view`, with the character's 90 main slots.
     fn many(view: View, n: u32) -> Open {
         let pages = (1..=n).map(|p| page(p, "iron-plate", "")).collect();
-        Open::new(book(pages, n, 1), Vec::new(), 90, view)
+        Open::new(book(pages, n, 1), Vec::new(), Vec::new(), 90, view)
     }
 
     /// An open question.
@@ -1474,7 +1612,7 @@ mod tests {
     #[test]
     fn the_window_scrolls_when_the_rows_do_not_fit() {
         let pages: Vec<BookPage> = (1..=30).map(|n| page(n, "iron-plate", "")).collect();
-        let mut open = Open::new(book(pages, 30, 1), Vec::new(), 90, View::List);
+        let mut open = Open::new(book(pages, 30, 1), Vec::new(), Vec::new(), 90, View::List);
         // 31 rows, and 6 fit in the room of 863: the last 25 are scrolled past.
         open.wheel(-50, SCREEN, 1.0);
         assert_eq!(open.scroll, 25);
@@ -1582,7 +1720,6 @@ mod tests {
             Outcome::Take(vec![1], BookTake::Hand)
         );
         assert_eq!(open.hand_from, Some(1), "the hand shows over the place it came from");
-        assert_eq!(open.hand_place(), Some(1));
     }
 
     #[test]
@@ -1779,9 +1916,141 @@ mod tests {
     }
 
     #[test]
-    fn the_hint_has_the_modifier_in_front_of_the_wheel() {
-        let raw = "Use __CONTROL_STYLE_BEGIN____1__Mouse wheel__CONTROL_STYLE_END__ to change active blueprint.";
-        assert_eq!(hint_from(raw, "Shift"), "Use Shift + Mouse wheel to change active blueprint.");
+    fn the_hint_names_the_two_cycle_keys_as_their_bindings_say() {
+        let raw = "Use __CONTROL__cycle-blueprint-forwards__ and __CONTROL__cycle-blueprint-backwards__ to change active blueprint.";
+        let keys =
+            CycleKeys { forwards: "Shift + Mouse wheel down".into(), backwards: "Shift + Mouse wheel up".into() };
+        assert_eq!(
+            hint_from(raw, &keys),
+            "Use Shift + Mouse wheel down and Shift + Mouse wheel up to change active blueprint."
+        );
+        // A rebound key shows its own words.
+        let ctrl =
+            CycleKeys { forwards: "Control + Mouse wheel down".into(), backwards: "Alt + Mouse wheel up".into() };
+        assert!(hint_from(raw, &ctrl).starts_with("Use Control + Mouse wheel down and Alt + Mouse wheel up"));
+    }
+
+    #[test]
+    fn the_cycle_keys_are_the_controls_first_bindings_in_the_game_s_words() {
+        // The defaults are Shift with the wheel. Words that the locale lacks are shown as their names.
+        let keys = CycleKeys::of(&Keybinds::parse(""), &Words::default());
+        assert_eq!(keys.forwards, "shift + mouse-wheel-down");
+        assert_eq!(keys.backwards, "shift + mouse-wheel-up");
+    }
+
+    #[test]
+    fn a_binding_is_its_modifiers_then_its_input_in_the_words() {
+        let word = |key: &str| key.to_string();
+        let shift_wheel = Binding { mods: Mods { shift: true, ..Mods::default() }, input: Input::WheelDown };
+        assert_eq!(binding_text(&shift_wheel, word), "shift + mouse-wheel-down");
+        let ctrl_alt_click = Binding {
+            mods: Mods { control: true, alt: true, ..Mods::default() },
+            input: Input::Mouse(MouseButton::Left),
+        };
+        assert_eq!(binding_text(&ctrl_alt_click, word), "control + alt + mouse-button-1");
+        let plain = Binding { mods: Mods::default(), input: Input::WheelUp };
+        assert_eq!(binding_text(&plain, word), "mouse-wheel-up");
+    }
+
+    #[test]
+    fn an_answer_is_taken_only_for_the_last_request() {
+        assert!(answer_taken(Some(7), 7));
+        assert!(!answer_taken(Some(8), 7), "an older request's answer is dropped");
+        assert!(!answer_taken(None, 7), "nothing asked, nothing taken");
+    }
+
+    #[test]
+    fn a_window_of_a_book_closes_when_its_slot_holds_no_book() {
+        let book = |item: &ItemId| item.name() == "blueprint-book";
+        let main: Vec<Slot> =
+            vec![Some((ItemId::normal("blueprint-book"), 1)), None, Some((ItemId::normal("iron-plate"), 5))];
+        assert!(slot_holds_book(&main, 1, book));
+        assert!(!slot_holds_book(&main, 2, book), "an empty slot holds no book");
+        assert!(!slot_holds_book(&main, 3, book), "a plate is no book");
+        assert!(!slot_holds_book(&main, 4, book), "past the slots");
+        assert!(!slot_holds_book(&main, 0, book), "there is no slot 0");
+    }
+
+    #[test]
+    fn the_hand_of_a_book_window_is_the_library_stack_a_planner_from_a_slot_or_nothing() {
+        assert_eq!(hand_item(true, Some(4), true), HandItem::Planner(-1), "the library stack first");
+        assert_eq!(hand_item(false, Some(4), true), HandItem::Planner(4));
+        assert_eq!(hand_item(false, None, true), HandItem::Other);
+        assert_eq!(hand_item(false, None, false), HandItem::Empty);
+        assert!(library_holds(true, -1));
+        assert!(!library_holds(true, 3), "a tool from a slot is not the library's");
+        assert!(!library_holds(false, -1));
+    }
+
+    #[test]
+    fn each_outcome_sends_its_book_command_with_the_request_and_the_book() {
+        let book = [2, 1];
+        let take = Outcome::Take(vec![2, 1, 3], BookTake::One);
+        assert_eq!(
+            command(&take, 9, 4, &book),
+            Some(Command::BookTake { q: 9, slot: 4, path: vec![2, 1, 3], how: BookTake::One })
+        );
+        let put = Outcome::Put { place: 0, from: 5 };
+        assert_eq!(
+            command(&put, 9, 4, &book),
+            Some(Command::BookPut { q: 9, slot: 4, path: vec![2, 1], place: 0, from: 5 })
+        );
+        assert_eq!(
+            command(&Outcome::Page(-1), 9, 4, &[]),
+            Some(Command::BookPage { q: Some(9), slot: 4, path: vec![], step: -1 })
+        );
+        let label = Outcome::Label { name: "Loaf".into(), text: String::new(), icons: Vec::new() };
+        assert_eq!(
+            command(&label, 9, 4, &book),
+            Some(Command::BookLabel {
+                q: 9,
+                slot: 4,
+                path: vec![2, 1],
+                name: "Loaf".into(),
+                text: String::new(),
+                icons: Vec::new()
+            })
+        );
+        assert_eq!(
+            command(&Outcome::Copy, 9, 4, &book),
+            Some(Command::PlannerCopy { q: 9, slot: 4, path: vec![2, 1] })
+        );
+        assert_eq!(
+            command(&Outcome::Delete, 9, 4, &book),
+            Some(Command::BlueprintDelete { slot: 4, path: vec![2, 1] })
+        );
+    }
+
+    #[test]
+    fn the_outcomes_the_caller_sends_itself_send_no_book_command() {
+        for outcome in [
+            Outcome::Nothing,
+            Outcome::Close,
+            Outcome::Main(2),
+            Outcome::MoveIn(2),
+            Outcome::OpenPage(vec![1], "iron-chest".into()),
+            Outcome::Refused,
+            Outcome::Pick(1),
+            Outcome::View(View::Grid),
+        ] {
+            assert_eq!(command(&outcome, 9, 4, &[]), None, "{outcome:?}");
+        }
+    }
+
+    #[test]
+    fn a_book_window_line_names_the_book_its_path_and_its_pages() {
+        let info = book(vec![page(1, "iron-plate", ""), page(3, "gear", "")], 3, 1);
+        assert_eq!(log_line(&info, &[], false), "book: open slot 2 path [], 2 pages, active 1");
+        assert_eq!(log_line(&info, &[4, 1], true), "book: now slot 2 path [4, 1], 2 pages, active 1");
+    }
+
+    #[test]
+    fn the_lines_of_the_books_above_show_their_names_or_unnamed() {
+        let mut open = open(View::List);
+        open.path = vec![4];
+        open.names = vec!["Outer".into()];
+        assert_eq!(open.child_names(), vec!["Outer".to_string(), "Book".to_string()]);
+        assert_eq!(open.book_ref(), BookRef { slot: 2, path: vec![4], names: vec!["Outer".into()] });
     }
 
     #[test]
@@ -1832,9 +2101,9 @@ mod tests {
     fn a_page_in_the_hand_is_shown_at_its_place_until_a_put() {
         let mut open = open(View::List);
         open.press(Some(Hit::Place(1)), MouseButton::Left, none(), HandItem::Empty);
-        assert_eq!(open.hand_place(), Some(1));
+        assert_eq!(open.hand_from, Some(1));
         open.press(Some(Hit::Place(2)), MouseButton::Left, none(), HandItem::Planner(-1));
-        assert_eq!(open.hand_place(), None, "a put clears the hand's place");
+        assert_eq!(open.hand_from, None, "a put clears the hand's place");
     }
 
     #[test]

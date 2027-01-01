@@ -836,6 +836,10 @@ impl Open {
         if self.waiting || self.asking {
             return Outcome::Nothing;
         }
+        // A page of a book has no new contents yet (a follow-up): its button does nothing.
+        if button == Button::NewContents && !self.path.is_empty() {
+            return Outcome::Nothing;
+        }
         if matches!(button, Button::Copy | Button::NewContents) {
             if self.state.icons.is_empty() {
                 return Outcome::NoIcon;
@@ -2629,6 +2633,13 @@ mod tests {
         else {
             panic!("new contents saves the slot");
         };
+    }
+
+    #[test]
+    fn a_page_of_a_book_has_no_new_contents_yet() {
+        let mut open = open();
+        open.path = vec![2, 1];
+        assert_eq!(open.button(Button::NewContents), Outcome::Nothing);
     }
 
     #[test]

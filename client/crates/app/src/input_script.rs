@@ -190,6 +190,27 @@ pub enum BlueprintSpot {
     AbsoluteY,
 }
 
+/// The parts of an open blueprint book window a `book` step names: the header's close, pencil, copy and delete buttons, the
+/// view buttons, the name of the last line, the delete question's back button, the dialog's name, text and confirm, and
+/// the numbered parts: the dialog's icon N (1 to 4), the page N and the character's main slot N (from 1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BookSpot {
+    Close,
+    Pencil,
+    Copy,
+    Delete,
+    Back,
+    Confirm,
+    List,
+    Grid,
+    Slots,
+    Name,
+    Text,
+    Icon(u32),
+    Page(u32),
+    Main(u32),
+}
+
 /// The parts of an open planner window a `planner` step names: the header's close, pencil, copy and delete buttons, the
 /// tick box, the tabs, the switches' words and the drop-down, the dialog's name, text and confirm, the current tab's
 /// filter N, a mapping's side N ("from" or "to"), the character's main slot N, and, for the numbered parts, the dialog's
@@ -314,6 +335,9 @@ pub enum Step {
     /// Puts the mouse over a part of the open planner window (see [`PlannerSpot`]). Does nothing, with an error in the log,
     /// while no such part is there.
     Planner(PlannerSpot),
+    /// Puts the mouse over a part of the open blueprint book window (see [`BookSpot`]). Does nothing, with an error in the
+    /// log, while no such part is there.
+    Book(BookSpot),
     /// Puts the mouse over a part of the open "Change logistic group" dialog (see [`GroupSpot`]).
     GroupField(GroupSpot),
     /// Puts the mouse over a group's row (`row`) or bin (`delete`) in the open group dialog. The group is named NAME: ""
@@ -400,6 +424,7 @@ impl fmt::Display for Step {
             }
             Step::Blueprint(spot) => write!(f, "blueprint {}", blueprint_spot_name(*spot)),
             Step::Planner(spot) => write!(f, "planner {}", planner_spot_name(*spot)),
+            Step::Book(spot) => write!(f, "book {}", book_spot_name(*spot)),
             Step::GroupField(spot) => write!(f, "group_field {}", group_spot_name(*spot)),
             Step::Quality(name) => write!(f, "quality {name}"),
             Step::Comparator(ComparatorSpot::Dropdown) => write!(f, "comparator open"),
@@ -697,6 +722,61 @@ fn planner_spot_name(spot: PlannerSpot) -> String {
     }
 }
 
+/// A `book` step's part: a word ("close", "pencil", "copy", "delete", "back", "confirm", "list", "grid", "slots", "name" or
+/// "text"), or a pair `["word", N]`: "icon" with 1 to 4, and "page" and "main" with a number from 1.
+fn book_spot(value: &Value) -> Result<BookSpot> {
+    let (word, number) = match value {
+        Value::String(word) => (word.as_str(), None),
+        Value::Array(pair) => match pair.as_slice() {
+            [Value::String(word), n] => {
+                (word.as_str(), Some(n.as_u64().context("book needs a number after its part's name")?))
+            }
+            _ => bail!("book's pair is [\"part\", N]"),
+        },
+        _ => bail!("book needs a part's name"),
+    };
+    Ok(match (word, number) {
+        ("close", None) => BookSpot::Close,
+        ("pencil", None) => BookSpot::Pencil,
+        ("copy", None) => BookSpot::Copy,
+        ("delete", None) => BookSpot::Delete,
+        ("back", None) => BookSpot::Back,
+        ("confirm", None) => BookSpot::Confirm,
+        ("list", None) => BookSpot::List,
+        ("grid", None) => BookSpot::Grid,
+        ("slots", None) => BookSpot::Slots,
+        ("name", None) => BookSpot::Name,
+        ("text", None) => BookSpot::Text,
+        ("icon", Some(n)) if (1..=4).contains(&n) => BookSpot::Icon(n as u32),
+        ("page", Some(n)) if n >= 1 => BookSpot::Page(n as u32),
+        ("main", Some(n)) if n >= 1 => BookSpot::Main(n as u32),
+        _ => bail!(
+            "book needs close, pencil, copy, delete, back, confirm, list, grid, slots, name or text, or [\"icon\", 1 to 4], \
+             [\"page\", N] or [\"main\", N]"
+        ),
+    })
+}
+
+/// The words a book part is named by in the log (its number after it, where it has one).
+fn book_spot_name(spot: BookSpot) -> String {
+    match spot {
+        BookSpot::Close => "close".into(),
+        BookSpot::Pencil => "pencil".into(),
+        BookSpot::Copy => "copy".into(),
+        BookSpot::Delete => "delete".into(),
+        BookSpot::Back => "back".into(),
+        BookSpot::Confirm => "confirm".into(),
+        BookSpot::List => "list".into(),
+        BookSpot::Grid => "grid".into(),
+        BookSpot::Slots => "slots".into(),
+        BookSpot::Name => "name".into(),
+        BookSpot::Text => "text".into(),
+        BookSpot::Icon(n) => format!("icon {n}"),
+        BookSpot::Page(n) => format!("page {n}"),
+        BookSpot::Main(n) => format!("main {n}"),
+    }
+}
+
 /// A `group_field` step's part: "name", "multiplier" or "confirm".
 fn group_spot(value: &Value) -> Result<GroupSpot> {
     match value.as_str() {
@@ -861,6 +941,7 @@ fn parse_step(v: &Value) -> Result<Step> {
         }
         "blueprint" => Step::Blueprint(blueprint_spot(value)?),
         "planner" => Step::Planner(planner_spot(value)?),
+        "book" => Step::Book(book_spot(value)?),
         "group_field" => Step::GroupField(group_spot(value)?),
         "group" => {
             let pair = value.as_array().filter(|a| a.len() == 2).context("group needs [NAME, \"row\"|\"delete\"]")?;
@@ -1504,6 +1585,47 @@ mod tests {
             r#"{"steps": [{"planner": ["filter"]}]}"#,
             r#"{"steps": [{"planner": ["filter", "3"]}]}"#,
             r#"{"steps": [{"planner": "fence"}]}"#,
+        ] {
+            assert!(Script::parse(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn book_steps_name_their_parts_and_numbers_from_one() {
+        let text = r#"{"steps": [
+            {"book": "pencil"}, {"book": "delete"}, {"book": "back"}, {"book": "confirm"},
+            {"book": "list"}, {"book": "grid"}, {"book": "slots"}, {"book": "name"}, {"book": "text"},
+            {"book": ["icon", 4]}, {"book": ["page", 3]}, {"book": ["main", 10]}, {"book": "close"}, {"book": "copy"}
+        ]}"#;
+        let script = Script::parse(text).unwrap();
+        assert_eq!(
+            script.steps,
+            vec![
+                Step::Book(BookSpot::Pencil),
+                Step::Book(BookSpot::Delete),
+                Step::Book(BookSpot::Back),
+                Step::Book(BookSpot::Confirm),
+                Step::Book(BookSpot::List),
+                Step::Book(BookSpot::Grid),
+                Step::Book(BookSpot::Slots),
+                Step::Book(BookSpot::Name),
+                Step::Book(BookSpot::Text),
+                Step::Book(BookSpot::Icon(4)),
+                Step::Book(BookSpot::Page(3)),
+                Step::Book(BookSpot::Main(10)),
+                Step::Book(BookSpot::Close),
+                Step::Book(BookSpot::Copy),
+            ]
+        );
+        assert_eq!(Step::Book(BookSpot::Page(3)).to_string(), "book page 3");
+        assert_eq!(Step::Book(BookSpot::Delete).to_string(), "book delete");
+        for bad in [
+            r#"{"steps": [{"book": "icon 2"}]}"#,
+            r#"{"steps": [{"book": ["icon", 5]}]}"#,
+            r#"{"steps": [{"book": ["page", 0]}]}"#,
+            r#"{"steps": [{"book": ["page"]}]}"#,
+            r#"{"steps": [{"book": "fence"}]}"#,
+            r#"{"steps": [{"book": "Pencil"}]}"#,
         ] {
             assert!(Script::parse(bad).is_err(), "{bad}");
         }

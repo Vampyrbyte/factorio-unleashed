@@ -230,7 +230,6 @@ pub struct Game {
     /// The planner window's contents (`plw`) as they came: the answer to the last `pl_open` or `pl_set`.
     pub planner_info: Option<Box<unleashed_protocol::PlannerInfo>>,
     /// The book window's contents (`bkw`), joined from their parts, as they came: the answer to the last book command.
-    #[allow(dead_code)] // Read by the book window (BK2a), which is not wired yet.
     pub book_info: Option<Box<unleashed_protocol::BookPart>>,
     /// The parts of a book window's answer still arriving (see `BookGather`).
     pub book_gather: BookGather,
@@ -564,6 +563,9 @@ impl Game {
                             self.blueprint_oks.clear();
                             self.area.window_clip = None;
                             self.area.ask = None;
+                            // The book window goes with the character too, with its answer.
+                            self.book_info = None;
+                            self.book_gather = BookGather::default();
                         }
                         ServerMsg::Clip(clip) => self.area.answer(clip.as_ref().clone()),
                         ServerMsg::Welcome(_) | ServerMsg::Surface(_) => {
