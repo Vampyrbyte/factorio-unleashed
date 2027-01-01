@@ -88,11 +88,11 @@ const GREEN_HEIGHT: f64 = 32.0;
 /// The close button's place, as in the other windows: 12 from the right edge, 8 from the top, 24 square.
 const CLOSE_BOX: [f64; 4] = [WIDTH - 36.0, 8.0, 24.0, 24.0];
 /// The confirmation: a window of 310 by 132 in the middle of the screen.
-const CONFIRM_WIDTH: f64 = 310.0;
-const CONFIRM_HEIGHT: f64 = 132.0;
+pub(crate) const CONFIRM_WIDTH: f64 = 310.0;
+pub(crate) const CONFIRM_HEIGHT: f64 = 132.0;
 const CONFIRM_PANEL: [f64; 4] = [12.0, 39.0, 286.0, 37.0];
-const CONFIRM_BACK: [f64; 4] = [12.0, 88.0, 112.0, 32.0];
-const CONFIRM_DISCARD: [f64; 4] = [140.0, 88.0, 158.0, 32.0];
+pub(crate) const CONFIRM_BACK: [f64; 4] = [12.0, 88.0, 112.0, 32.0];
+pub(crate) const CONFIRM_DISCARD: [f64; 4] = [140.0, 88.0, 158.0, 32.0];
 /// The longest name and description, in bytes.
 const NAME_BYTES: usize = 200;
 const TEXT_BYTES: usize = 500;
@@ -147,6 +147,16 @@ pub(crate) fn to_window(place: ([f64; 4], f64), point: (f64, f64)) -> (f64, f64)
 /// Whether `point` is inside `rect` (its left and top edges included).
 pub(crate) fn inside(rect: [f64; 4], point: (f64, f64)) -> bool {
     point.0 >= rect[0] && point.0 < rect[0] + rect[2] && point.1 >= rect[1] && point.1 < rect[1] + rect[3]
+}
+
+/// The places of the big picture's icons for `count` icons (0 to 4): one icon at its place, two to four in these places
+/// in the order of their index. Interface pixels, in the window of the blueprint's picture (`ITEM_ICON`).
+pub(crate) fn big_icon_rects(count: usize) -> Vec<[f64; 4]> {
+    match count {
+        0 => Vec::new(),
+        1 => vec![ONE_BIG_ICON],
+        n => BIG_ICONS[..n.min(BIG_ICONS.len())].to_vec(),
+    }
 }
 
 /// The place of a component slot `i` (in the window's order, ten in a row).
@@ -573,11 +583,7 @@ impl Open {
 
     /// The big picture's icons with their places (interface pixels): one icon at its place, two to four in order.
     pub fn big_icons(&self) -> Vec<([f64; 4], &BlueprintIcon)> {
-        match self.state.icons.as_slice() {
-            [] => Vec::new(),
-            [one] => vec![(ONE_BIG_ICON, one)],
-            many => many.iter().zip(BIG_ICONS).map(|(icon, rect)| (rect, icon)).collect(),
-        }
+        big_icon_rects(self.state.icons.len()).into_iter().zip(&self.state.icons).collect()
     }
 
     /// The contents' top left in the blueprint's coordinates (see `corner_of`).
@@ -1436,7 +1442,7 @@ const HALF_WHITE: [f32; 4] = [1.0, 1.0, 1.0, 0.5];
 /// The ground of the preview's panel: plain, until the preview is drawn in it.
 const PREVIEW_GROUND: [f32; 4] = [0.12, 0.12, 0.12, 1.0];
 /// The item icon's box in the icon section (64 pixels), in interface pixels.
-const ITEM_ICON: [f64; 4] = [28.0, 112.0, 64.0, 64.0];
+pub(crate) const ITEM_ICON: [f64; 4] = [28.0, 112.0, 64.0, 64.0];
 /// The sections' boxes (interface pixels), from the table of places, and the middles of their labels.
 const SECTION_X: f64 = 16.0;
 const SECTION_WIDTH: f64 = 424.0;
@@ -1992,7 +1998,10 @@ pub fn draw(
     }
 
     if open.asking {
-        draw_confirmation(ui, renderer, gui, words, confirm, hit, out);
+        let question = words.ui("", "generic-unconfirmed-changes");
+        let discard = words.ui("", "discard-changes");
+        let (back, discard_hit) = (hit == Some(Hit::Back), hit == Some(Hit::Discard));
+        draw_question(ui, renderer, gui, words, confirm, question, discard, back, discard_hit, out);
     }
 }
 
@@ -2104,14 +2113,19 @@ fn draw_grid_field(
     }
 }
 
-/// The confirmation: its frame, its question, and its two buttons (back to the window, or discard the changes).
-fn draw_confirmation(
+/// The confirmation: its frame, its `question`, and its two buttons: back to the window (`back` hovered), or `discard`
+/// (`discard_hovered`). The book's delete question is drawn by it too.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn draw_question(
     ui: &mut Ui,
     renderer: &mut Renderer,
     gui: &GuiDb,
     words: &Words,
     confirm: Place,
-    hit: Option<Hit>,
+    question: &str,
+    discard: &str,
+    back_hovered: bool,
+    discard_hovered: bool,
     out: &mut Vec<UiQuad>,
 ) {
     let s = confirm.1;
@@ -2123,22 +2137,21 @@ fn draw_confirmation(
         inventory::label(ui, renderer, out, font, at, &title, TITLE_COLOUR, s);
     }
     if let Some(font) = gui.fonts.get("default") {
-        let question = words.ui("", "generic-unconfirmed-changes").to_string();
         let at = [CONFIRM_PANEL[0] + 8.0, CONFIRM_PANEL[1] + CONFIRM_PANEL[3] / 2.0];
-        text_in(ui, renderer, out, font, font.size, confirm, at, Align::Left, WHITE, &question);
+        text_in(ui, renderer, out, font, font.size, confirm, at, Align::Left, WHITE, question);
     }
     let buttons = [
-        ("back_button", CONFIRM_BACK, Hit::Back, words.ui("gui", "cancel").to_string()),
-        ("red_confirm_button", CONFIRM_DISCARD, Hit::Discard, words.ui("", "discard-changes").to_string()),
+        ("back_button", CONFIRM_BACK, back_hovered, words.ui("gui", "cancel")),
+        ("red_confirm_button", CONFIRM_DISCARD, discard_hovered, discard),
     ];
-    for (style_name, rect, button, word) in buttons {
+    for (style_name, rect, hovered, word) in buttons {
         let Some(style) = gui.buttons.get(style_name) else { continue };
-        let look = if hit == Some(button) { &style.hovered } else { &style.normal };
+        let look = if hovered { &style.hovered } else { &style.normal };
         look_at(ui, out, look, confirm, rect);
         if let Some(font) = gui.fonts.get(&style.font) {
             let at = [rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0];
-            let colour = word_colour(&style.font_colours, false, hit == Some(button));
-            text_in(ui, renderer, out, font, font.size, confirm, at, Align::Centre, colour, &word);
+            let colour = word_colour(&style.font_colours, false, hovered);
+            text_in(ui, renderer, out, font, font.size, confirm, at, Align::Centre, colour, word);
         }
     }
 }

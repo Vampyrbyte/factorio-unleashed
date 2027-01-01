@@ -10,6 +10,8 @@ mod belt_drag;
 mod belt_sim;
 mod belts;
 mod blueprint_window;
+#[allow(dead_code)]
+mod book_window;
 mod camera;
 mod chest;
 mod chooser;

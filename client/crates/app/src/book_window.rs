@@ -1,0 +1,1847 @@
+//! The blueprint book's window ("Blueprint book"): the book's pages, its header and picture, and what its clicks do. The
+//! state, the rules and the places are pure and tested with the game's measures; the drawing is at the end. Places are
+//! interface pixels from the window's top left, measured in the game at scale 1, unless said. The book's contents come
+//! from the bridge (`bkw`), and an answer is shown when it comes; nothing here guesses what the game will do with a
+//! click. It shares the planners' window's dialog measures, its main slots and its helpers, and the blueprint window's
+//! helpers and its question ("Are you sure..."). The dialog's drawing is its own, as the planners' is a private painter.
+
+use unleashed_assets::gui::{FontStyle, GuiDb, Look, signal_key};
+use unleashed_assets::{Layer, Words};
+use unleashed_protocol::{BlueprintIcon, BookPage, BookPart, BookTake, ItemId, Role};
+use unleashed_render::{Renderer, UiQuad};
+use winit::event::MouseButton;
+use winit::keyboard::ModifiersState;
+
+use crate::blueprint_window::{
+    CONFIRM_BACK, CONFIRM_DISCARD, CONFIRM_HEIGHT, CONFIRM_WIDTH, ITEM_ICON, Place, big_icon_rects, centred,
+    confirm_place, description_lines, draw_question, fit_name, icon_in, inside, mini_button, name_font, text_in,
+    to_screen, to_window, word_colour,
+};
+use crate::hand::{HandStack, Slot};
+use crate::inventory::{self, SlotDraw, TITLE_COLOUR};
+use crate::planner_window::{
+    self, EDIT_CLOSE, EDIT_CONFIRM, EDIT_DESCRIPTION_MIDDLE, EDIT_HEIGHT, EDIT_ICON_MIDDLE, EDIT_LABEL_X, EDIT_NAME,
+    EDIT_NAME_MIDDLE, EDIT_PANEL, EDIT_PICTURE, EDIT_TEXT, EDIT_TITLE_MIDDLE, EDIT_WIDTH, Edit, Focus, ICONS,
+    NAME_BYTES, TEXT_BYTES, edit_icon, edit_place, main_slot,
+};
+use crate::text_field::{Allowed, Count, TextField};
+use crate::tooltip::Subject;
+use crate::ui::{Align, BLACK, SLOT_INSET, Ui, WHITE};
+
+/// The window's width in the list and grid views, and in the slots view.
+const WIDTH: f64 = 984.0;
+const SLOTS_WIDTH: f64 = 884.0;
+/// The panels: their top, the gap from their bottom to the window's, and the left panel's width. The right panel
+/// begins at x 447 and ends 12 before the window's right edge. A header band is 36 high.
+const PANEL_TOP: f64 = 39.0;
+const PANEL_BOTTOM: f64 = 12.0;
+const LEFT_X: f64 = 12.0;
+const LEFT_WIDTH: f64 = 424.0;
+const RIGHT_X: f64 = 447.0;
+const RIGHT_MARGIN: f64 = 12.0;
+const HEADER: f64 = 36.0;
+/// The character's word: x 24, middle y 58 (as the planners' window has it).
+const CHARACTER_X: f64 = 24.0;
+const CHARACTER_MIDDLE: f64 = 58.0;
+/// The right panel's content starts at x 460. The header's title and its buttons have their middles at y 57.
+const CONTENT_X: f64 = 460.0;
+const HEADER_MIDDLE: f64 = 57.0;
+/// The header buttons and the view buttons: 28 square, their middles this far from the window's right edge (copy, upgrade,
+/// export, delete; list, grid, slots).
+const BUTTON: f64 = 28.0;
+const HEADER_BUTTONS: [(Hit, f64); 4] =
+    [(Hit::Copy, 115.0), (Hit::Upgrade, 83.0), (Hit::Export, 50.0), (Hit::Delete, 18.0)];
+const VIEW_MIDDLE: f64 = 189.0;
+const VIEWS: [(View, f64); 3] = [(View::List, 83.0), (View::Grid, 50.0), (View::Slots, 18.0)];
+/// The picture on a button.
+const PICTURE: f64 = 20.0;
+/// The book's picture: 64 square from (459, 78).
+const PICTURE_BOX: [f64; 4] = [459.0, 78.0, 64.0, 64.0];
+/// The lines beside the picture: from x 510, the first's middle at y 94, 26 further each, 16 further in each.
+const LINE_X: f64 = 510.0;
+const LINE_MIDDLE: f64 = 94.0;
+const LINE_STEP: f64 = 26.0;
+const LINE_INDENT: f64 = 16.0;
+/// The pencil after the last line: 16 square, 4 after its text.
+const PENCIL: f64 = 16.0;
+const PENCIL_GAP: f64 = 4.0;
+/// The pages of the list and the grid start at y 222, the slots at y 220.
+const PAGES_TOP: f64 = 222.0;
+const SLOTS_TOP: f64 = 220.0;
+/// A place's picture in the list and the grid: 76 square. In the slots view it is 40 square.
+const PAGE: f64 = 76.0;
+const SLOT: f64 = 40.0;
+/// The list: its places from x 461, 92 apart, the name at x 544 on middle y 230 (8 below the row's top).
+const LIST_X: f64 = 461.0;
+const LIST_PITCH: f64 = 92.0;
+const LIST_NAME_X: f64 = 544.0;
+const LIST_NAME_OFFSET: f64 = 8.0;
+/// The grid: six a row, 84 apart across and 106 down, from (461, 222).
+const GRID_COLUMNS: usize = 6;
+const GRID_PITCH_X: f64 = 84.0;
+const GRID_PITCH_Y: f64 = 106.0;
+/// The slots: ten a row, from (460, 220).
+const SLOTS_COLUMNS: usize = 10;
+const SLOTS_X: f64 = 460.0;
+/// The frame's height: 232 with two lines, 26 more for each line further, and the rows' pitch, at least the planners'
+/// frame's height; at most the screen's height less `SCREEN_RESERVE`, both in interface pixels.
+const BASE_HEIGHT: f64 = 232.0;
+const SCREEN_RESERVE: f64 = 153.0;
+/// The green frame round the active page: 4 wide.
+const ACTIVE_WIDTH: f64 = 4.0;
+const ACTIVE_GREEN: [f32; 4] = [0.45, 0.9, 0.3, 1.0];
+/// The thin line between two rows of the list.
+const SEPARATOR: [f32; 4] = [0.0, 0.0, 0.0, 0.5];
+/// The hand's picture in a place, 32 square as the inventory's slots draw it.
+const HAND_PICTURE: f64 = 32.0;
+/// The height of a line's name as a press takes it (its text's height).
+const NAME_HEIGHT: f64 = 20.0;
+/// The word for the modifier in the hint, in `[control-keys]`.
+const SHIFT_KEY: &str = "shift";
+/// The width the blueprint window's big icons are scaled against (32 units, as its icons' scale reads them).
+const ICON_UNITS: f64 = 32.0;
+
+/// The views of the pages: a list with names, a grid of pictures with names under them, or the slots with no names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum View {
+    List,
+    Grid,
+    Slots,
+}
+
+/// What the hand holds, as the window's clicks see it: nothing, a blueprint, planner or book from a stack (`from` is its
+/// main slot, or -1 for the library stack), or anything else.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HandItem {
+    Empty,
+    Planner(i32),
+    Other,
+}
+
+/// Which part of the screen a window part is in: the window, its dialog, or the delete question.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Plane {
+    Window,
+    Edit,
+    Question,
+}
+
+/// What the mouse is over in the book's window (or in its dialog or question while they are open): a header button, the
+/// view buttons, the name or its pencil, a main slot of the character (1 and up), a place of the book (1 and up), the
+/// window's right panel elsewhere, or in the dialog its close button, name, description, an icon slot (1 to 4), its green
+/// button or the dialog elsewhere; in the question its two buttons or elsewhere in it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Hit {
+    Close,
+    Main(u32),
+    Pencil,
+    Name,
+    Copy,
+    Upgrade,
+    Export,
+    Delete,
+    View(View),
+    Place(u32),
+    Panel,
+    EditClose,
+    EditName,
+    EditText,
+    EditIcon(u32),
+    Confirm,
+    EditPanel,
+    Back,
+    DeleteBook,
+    Question,
+}
+
+/// What a click or key does beyond the window's own state, for the caller to act on. A page's path is the book's path
+/// and the page's place at its end (see [`Open::path`]).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Outcome {
+    /// Nothing for the caller to do.
+    Nothing,
+    /// Close the window.
+    Close,
+    /// A main slot of the character was clicked: the caller takes the click as the character's window does.
+    Main(u32),
+    /// A main slot was clicked with Shift or Ctrl and nothing of the book's in the hand: the caller moves the stack in it
+    /// into the book (if it is a blueprint, planner or book).
+    MoveIn(u32),
+    /// Take the page at the path: to the hand (`BookTake::Hand`), to the inventory (`One`), or every page of its kind to
+    /// the inventory (`All`).
+    Take(Vec<u32>, BookTake),
+    /// Open the page's own window: a blueprint's, a planner's, or a book's (its path and item).
+    OpenPage(Vec<u32>, String),
+    /// Put what is in the hand into the place, from the main slot `from` (-1 the library stack).
+    Put { place: u32, from: i32 },
+    /// The hand holds something no place takes: the notice is the caller's.
+    Refused,
+    /// The active page moves on by `step` (1 or -1): the cycle keys.
+    Page(i32),
+    /// The copy button: the book goes into the hand as a copy, and the window closes.
+    Copy,
+    /// The delete question's "Delete book": the book goes, and the window closes.
+    Delete,
+    /// "Confirm" of the dialog: the label to save, with its icons.
+    Label { name: String, text: String, icons: Vec<BlueprintIcon> },
+    /// Open the signal picker for the icon slot (1 to 4) of the dialog.
+    Pick(u32),
+    /// A view button was chosen: the caller keeps it for the next book.
+    View(View),
+}
+
+/// The book window's state. `info` is the last answer (`bkw`) for `slot`, and `path` the book's path (see the module's
+/// paths; empty for the book in `slot` itself). `scroll` is the first row in view, `edit` the dialog, `asking` the delete
+/// question, and `hand_from` the place a page in the hand came from (it shows the hand). `name_w` is the width of the last
+/// line's name, measured by [`Open::measure`] (0 until then).
+#[derive(Debug, Clone)]
+pub struct Open {
+    /// The book's main slot.
+    pub slot: i32,
+    /// The book's path: the places down to it from the main slot, the outermost book's first (empty for the book in
+    /// the slot itself).
+    pub path: Vec<u32>,
+    pub info: BookPart,
+    /// The character's number of main slots.
+    pub slots: u32,
+    pub view: View,
+    /// The first row in view (0 at the top).
+    pub scroll: usize,
+    /// The dialog, when it is open.
+    pub edit: Option<Edit>,
+    /// The delete question is up.
+    pub asking: bool,
+    /// The place the page in the hand was taken from, if there is one.
+    pub hand_from: Option<u32>,
+    /// The width of the last line's name (interface pixels), set by [`Open::measure`].
+    pub name_w: f64,
+}
+
+/// The window's measured layout for a screen: its place, its height, its rows, the rows in view and the scroll.
+#[derive(Clone, Copy, Debug)]
+struct Frame {
+    place: Place,
+    view: View,
+    height: f64,
+    rows: usize,
+    shown: usize,
+    scroll: usize,
+}
+
+impl Open {
+    /// The window for the book `info` at `path` (empty for the book in its slot), with the character's `slots` main slots
+    /// and the `view` the book was last shown in. Nothing is asked and nothing is open.
+    pub fn new(info: BookPart, path: Vec<u32>, slots: u32, view: View) -> Self {
+        Self {
+            slot: info.slot,
+            path,
+            info,
+            slots,
+            view,
+            scroll: 0,
+            edit: None,
+            asking: false,
+            hand_from: None,
+            name_w: 0.0,
+        }
+    }
+
+    /// The places the book shows: one more than its last used place (`size`), so that there is an empty one after it.
+    pub fn places(&self) -> u32 {
+        self.info.size + 1
+    }
+
+    /// The lines beside the picture: the character's, the books down to this one, and this one (with its pencil).
+    fn lines(&self) -> usize {
+        self.path.len() + 2
+    }
+
+    /// The path of the page at `place`: the book's path and the place at its end.
+    pub fn page_path(&self, place: u32) -> Vec<u32> {
+        let mut path = self.path.clone();
+        path.push(place);
+        path
+    }
+
+    /// The page at `place`, if the place holds one.
+    pub fn page(&self, place: u32) -> Option<&BookPage> {
+        self.info.pages.iter().find(|p| p.place == place)
+    }
+
+    /// The page's name as it is drawn: its label, or the item's name when it has none.
+    fn page_name(&self, place: u32, words: &Words) -> Option<String> {
+        let page = self.page(place)?;
+        Some(if page.label.is_empty() { words.item(&page.item).to_string() } else { page.label.clone() })
+    }
+
+    /// The last line's name as it is drawn: the book's name, or the words for an unnamed book.
+    fn last_name(&self, words: &Words) -> String {
+        if self.info.name.is_empty() {
+            words.ui("gui-blueprint-book", "unnamed-blueprint-book").to_string()
+        } else {
+            self.info.name.clone()
+        }
+    }
+
+    /// Measures the last line's name into `name_w` (interface pixels). The window calls this before each drawing.
+    pub fn measure(&mut self, ui: &mut Ui, gui: &GuiDb, words: &Words) {
+        let name = self.last_name(words);
+        self.name_w = name_font(gui).map_or(0.0, |(font, size)| f64::from(ui.text_width(font, size, &name)));
+    }
+
+    /// The frame for a screen and an interface scale: its place, its height, and its rows and scroll.
+    fn frame(&self, screen: (u32, u32), ui_scale: f64) -> Frame {
+        let room = (f64::from(screen.1) / ui_scale - SCREEN_RESERVE).max(0.0);
+        let height = frame_height(self.view, self.slots, self.lines(), self.places(), room);
+        let width = width_of(self.view);
+        let scale = ui_scale.min(f64::from(screen.0) / width).min(f64::from(screen.1) / height);
+        let rows = rows_of(self.view, self.places());
+        let shown = shown_rows(self.view, self.lines(), height).min(rows);
+        Frame {
+            place: centred(width, height, screen, scale),
+            view: self.view,
+            height,
+            rows,
+            shown,
+            scroll: self.scroll.min(rows - shown),
+        }
+    }
+
+    /// The window's place on the screen: its rectangle and its scale.
+    pub fn window(&self, screen: (u32, u32), ui_scale: f64) -> Place {
+        self.frame(screen, ui_scale).place
+    }
+
+    /// Moves the scroll by `steps` rows (positive up, towards the top), within the rows that are not in view. Nothing
+    /// while the dialog or the question is up.
+    pub fn wheel(&mut self, steps: i32, screen: (u32, u32), ui_scale: f64) {
+        if self.edit.is_some() || self.asking {
+            return;
+        }
+        let frame = self.frame(screen, ui_scale);
+        let next = frame.scroll as i64 - i64::from(steps);
+        self.scroll = next.clamp(0, (frame.rows - frame.shown) as i64) as usize;
+    }
+
+    /// The answer to a `bkw` (`info`). An answer for another slot changes nothing and keeps the window open (true); a
+    /// missing book closes it (false); else the window shows the answer (true).
+    pub fn answer(&mut self, info: BookPart) -> bool {
+        if info.slot != self.slot {
+            return true;
+        }
+        if info.missing {
+            return false;
+        }
+        self.info = info;
+        true
+    }
+
+    /// The hit at a point of the screen: the dialog first when it is open, then the question, then the window. None
+    /// outside all of them.
+    pub fn hit(&self, point: (f64, f64), screen: (u32, u32), ui_scale: f64) -> Option<Hit> {
+        if self.edit.is_some() {
+            return edit_hit(to_window(edit_place(screen, ui_scale), point));
+        }
+        if self.asking {
+            return question_hit(to_window(confirm_place(screen, ui_scale), point));
+        }
+        let frame = self.frame(screen, ui_scale);
+        self.window_hit(&frame, to_window(frame.place, point))
+    }
+
+    /// The hit at a point of the window (interface pixels).
+    fn window_hit(&self, frame: &Frame, p: (f64, f64)) -> Option<Hit> {
+        let width = width_of(frame.view);
+        if !inside([0.0, 0.0, width, frame.height], p) {
+            return None;
+        }
+        if inside(close_box(width), p) {
+            return Some(Hit::Close);
+        }
+        if let Some(n) = (1..=self.slots).find(|n| inside(main_slot(*n), p)) {
+            return Some(Hit::Main(n));
+        }
+        if inside(self.pencil_rect(), p) {
+            return Some(Hit::Pencil);
+        }
+        if inside(self.name_rect(), p) {
+            return Some(Hit::Name);
+        }
+        for (hit, from_right) in HEADER_BUTTONS {
+            if inside(button_rect(width, from_right, HEADER_MIDDLE), p) {
+                return Some(hit);
+            }
+        }
+        for (view, from_right) in VIEWS {
+            if inside(button_rect(width, from_right, VIEW_MIDDLE), p) {
+                return Some(Hit::View(view));
+            }
+        }
+        if let Some(n) = self.place_at(frame, p) {
+            return Some(Hit::Place(n));
+        }
+        inside(right_panel(frame), p).then_some(Hit::Panel)
+    }
+
+    /// The place (in view) whose cell holds the point `p` (window pixels).
+    fn place_at(&self, frame: &Frame, p: (f64, f64)) -> Option<u32> {
+        let per = per_row(frame.view) as u32;
+        let first = frame.scroll as u32 * per + 1;
+        let last = ((frame.scroll + frame.shown) as u32 * per).min(self.places());
+        (first..=last).find(|n| self.cell_rect(frame, *n).is_some_and(|r| inside(r, p)))
+    }
+
+    /// The row (from the scroll) and the column of place `n` when it is in view.
+    fn in_view(&self, frame: &Frame, n: u32) -> Option<(usize, usize)> {
+        if n == 0 || n > self.places() {
+            return None;
+        }
+        let i = (n - 1) as usize;
+        let per = per_row(frame.view);
+        let (row, column) = (i / per, i % per);
+        (row >= frame.scroll && row < frame.scroll + frame.shown).then(|| (row - frame.scroll, column))
+    }
+
+    /// The picture square of place `n` (window pixels), when it is in view.
+    fn square(&self, frame: &Frame, n: u32) -> Option<[f64; 4]> {
+        let (row, column) = self.in_view(frame, n)?;
+        let row = row as f64;
+        let column = column as f64;
+        Some(match frame.view {
+            View::List => [LIST_X, PAGES_TOP + LIST_PITCH * row, PAGE, PAGE],
+            View::Grid => [LIST_X + GRID_PITCH_X * column, PAGES_TOP + GRID_PITCH_Y * row, PAGE, PAGE],
+            View::Slots => [SLOTS_X + SLOT * column, SLOTS_TOP + SLOT * row, SLOT, SLOT],
+        })
+    }
+
+    /// The hit cell of place `n` (window pixels), when it is in view: the row of the list, the cell of the grid, the
+    /// square of the slots.
+    fn cell_rect(&self, frame: &Frame, n: u32) -> Option<[f64; 4]> {
+        let square = self.square(frame, n)?;
+        Some(match frame.view {
+            View::List => [square[0], square[1], width_of(frame.view) - RIGHT_MARGIN - LIST_X, LIST_PITCH],
+            View::Grid => [square[0], square[1], GRID_PITCH_X, GRID_PITCH_Y],
+            View::Slots => square,
+        })
+    }
+
+    /// The last line's name, its place at the end of the lines (window pixels).
+    fn name_rect(&self) -> [f64; 4] {
+        let (x, middle) = self.last_line();
+        [x, middle - NAME_HEIGHT / 2.0, self.name_w, NAME_HEIGHT]
+    }
+
+    /// The pencil after the last line's name.
+    fn pencil_rect(&self) -> [f64; 4] {
+        let (x, middle) = self.last_line();
+        [x + self.name_w + PENCIL_GAP, middle - PENCIL / 2.0, PENCIL, PENCIL]
+    }
+
+    /// The x and the middle y of the last line (window pixels): it is the deepest line.
+    fn last_line(&self) -> (f64, f64) {
+        let depth = (self.lines() - 1) as f64;
+        (LINE_X + LINE_INDENT * depth, LINE_MIDDLE + LINE_STEP * depth)
+    }
+
+    /// The rectangle a hit's tooltip is over, in the window's interface pixels: a header button, a view button, a main
+    /// slot, or a place's square. None for the other hits.
+    pub fn hit_rect(&self, hit: Hit, screen: (u32, u32), ui_scale: f64) -> Option<[f64; 4]> {
+        let frame = self.frame(screen, ui_scale);
+        let width = width_of(frame.view);
+        match hit {
+            Hit::Copy | Hit::Upgrade | Hit::Export | Hit::Delete => header_rect(width, hit),
+            Hit::View(view) => VIEWS
+                .iter()
+                .find(|(v, _)| *v == view)
+                .map(|(_, from_right)| button_rect(width, *from_right, VIEW_MIDDLE)),
+            Hit::Main(n) => Some(main_slot(n)),
+            Hit::Place(n) => self.square(&frame, n),
+            _ => None,
+        }
+    }
+
+    /// The rectangle of a part for the script's mouse, with the plane it is in (its own pixels for the dialog and the
+    /// question, the window's else). None for a part that is not in view.
+    pub fn part_rect(&self, part: Hit, screen: (u32, u32), ui_scale: f64) -> Option<([f64; 4], Plane)> {
+        let frame = self.frame(screen, ui_scale);
+        let width = width_of(frame.view);
+        Some(match part {
+            Hit::EditClose => (EDIT_CLOSE, Plane::Edit),
+            Hit::EditName => (EDIT_NAME, Plane::Edit),
+            Hit::EditText => (EDIT_TEXT, Plane::Edit),
+            Hit::EditIcon(n) => (edit_icon(n), Plane::Edit),
+            Hit::Confirm => (EDIT_CONFIRM, Plane::Edit),
+            Hit::Back => (CONFIRM_BACK, Plane::Question),
+            Hit::DeleteBook => (CONFIRM_DISCARD, Plane::Question),
+            Hit::Close => (close_box(width), Plane::Window),
+            Hit::Pencil => (self.pencil_rect(), Plane::Window),
+            Hit::Name => (self.name_rect(), Plane::Window),
+            Hit::Place(n) => (self.cell_rect(&frame, n)?, Plane::Window),
+            other => (self.hit_rect(other, screen, ui_scale)?, Plane::Window),
+        })
+    }
+
+    /// What a hit's tooltip shows: a header button's or a view button's text, a main slot's item (as the character's window
+    /// shows it), or a page's name (its label, else its item's name). `main` is the character's main slots. None for a place
+    /// with nothing in it.
+    pub fn tip_subject(&self, hit: Hit, words: &Words, main: &[Slot]) -> Option<Subject> {
+        match hit {
+            Hit::Copy => Some(Subject::Text(words.ui("gui", "copy-this").to_string())),
+            Hit::Upgrade => Some(Subject::Text(words.ui("gui", "upgrade-blueprint-book-tooltip").to_string())),
+            Hit::Export => Some(Subject::Text(words.ui("gui", "export-to-string").to_string())),
+            Hit::Delete => Some(Subject::Text(words.ui("gui", "destroy-book").to_string())),
+            Hit::View(view) => Some(Subject::Text(words.ui("gui-blueprint-library", view_keys(view).0).to_string())),
+            Hit::Main(n) => {
+                main.get((n as usize).checked_sub(1)?)?.as_ref().map(|(item, _)| Subject::Item(item.clone()))
+            }
+            Hit::Place(n) => {
+                let page = self.page(n)?;
+                if page.label.is_empty() {
+                    Some(Subject::Item(ItemId::normal(&page.item)))
+                } else {
+                    Some(Subject::Title(page.label.clone()))
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// What a press does, for the hit under the mouse (see [`Hit`]), by `button`, with the keys `mods` held and what the
+    /// hand holds (`hand`). With the dialog open only its parts act; with the question open only its two buttons.
+    pub fn press(&mut self, hit: Option<Hit>, button: MouseButton, mods: ModifiersState, hand: HandItem) -> Outcome {
+        if self.edit.is_some() {
+            return self.press_edit(hit, button);
+        }
+        if self.asking {
+            return self.press_question(hit, button);
+        }
+        let left = button == MouseButton::Left;
+        match hit {
+            Some(Hit::Close) if left => Outcome::Close,
+            Some(Hit::Main(n)) => {
+                let moving = left && (mods.shift_key() || mods.control_key()) && !matches!(hand, HandItem::Planner(_));
+                if moving { Outcome::MoveIn(n) } else { Outcome::Main(n) }
+            }
+            Some(Hit::Pencil | Hit::Name) if left => {
+                self.edit = Some(self.new_edit());
+                Outcome::Nothing
+            }
+            Some(Hit::Copy) if left => Outcome::Copy,
+            Some(Hit::Delete) if left => {
+                self.asking = true;
+                Outcome::Nothing
+            }
+            Some(Hit::View(view)) if left => {
+                self.view = view;
+                self.scroll = 0;
+                Outcome::View(view)
+            }
+            Some(Hit::Place(n)) => self.press_place(n, left, mods, hand),
+            _ => Outcome::Nothing,
+        }
+    }
+
+    /// A press on a place. With a planner, blueprint or book in the hand a left press puts it there (with any keys). With
+    /// something else in the hand a left press is refused. With the hand empty, a left press takes the page to the hand,
+    /// Ctrl takes every page of its kind and Shift takes the page to the inventory, and a right press opens the page's window.
+    fn press_place(&mut self, n: u32, left: bool, mods: ModifiersState, hand: HandItem) -> Outcome {
+        match hand {
+            HandItem::Planner(from) => {
+                if !left {
+                    return Outcome::Nothing;
+                }
+                self.hand_from = None;
+                Outcome::Put { place: n, from }
+            }
+            HandItem::Other => {
+                if left {
+                    Outcome::Refused
+                } else {
+                    Outcome::Nothing
+                }
+            }
+            HandItem::Empty => {
+                let Some(page) = self.page(n) else { return Outcome::Nothing };
+                let item = page.item.clone();
+                let path = self.page_path(n);
+                if mods.control_key() {
+                    Outcome::Take(path, BookTake::All)
+                } else if mods.shift_key() {
+                    Outcome::Take(path, BookTake::One)
+                } else if left {
+                    self.hand_from = Some(n);
+                    Outcome::Take(path, BookTake::Hand)
+                } else {
+                    Outcome::OpenPage(path, item)
+                }
+            }
+        }
+    }
+
+    /// A press while the question is up: "Back" closes it, "Delete book" asks the caller to delete the book. Any other
+    /// press does nothing.
+    fn press_question(&mut self, hit: Option<Hit>, button: MouseButton) -> Outcome {
+        if button != MouseButton::Left {
+            return Outcome::Nothing;
+        }
+        match hit {
+            Some(Hit::Back) => {
+                self.asking = false;
+                Outcome::Nothing
+            }
+            Some(Hit::DeleteBook) => Outcome::Delete,
+            _ => Outcome::Nothing,
+        }
+    }
+
+    /// The dialog for the book's label: its name, description and icons, as the book has them.
+    fn new_edit(&self) -> Edit {
+        let mut icons = self.info.icons.clone();
+        icons.sort_by_key(|i| i.index);
+        Edit {
+            name: TextField::with_text(self.info.name.clone(), NAME_BYTES, Count::Bytes, Allowed::Any),
+            text: TextField::with_text(self.info.text.clone(), TEXT_BYTES, Count::Bytes, Allowed::Any),
+            icons,
+            focus: Focus::Name,
+        }
+    }
+
+    /// A press in the dialog: a field takes the keyboard, an icon is picked (left) or emptied (right), the close button
+    /// drops the dialog, and "Confirm" sends the label and closes the dialog.
+    fn press_edit(&mut self, hit: Option<Hit>, button: MouseButton) -> Outcome {
+        let left = button == MouseButton::Left;
+        match hit {
+            Some(Hit::EditName) if left => {
+                self.focus(Focus::Name);
+                Outcome::Nothing
+            }
+            Some(Hit::EditText) if left => {
+                self.focus(Focus::Text);
+                Outcome::Nothing
+            }
+            Some(Hit::EditIcon(n)) if left => Outcome::Pick(n),
+            Some(Hit::EditIcon(n)) => {
+                self.set_icon(n, None);
+                Outcome::Nothing
+            }
+            Some(Hit::EditClose) if left => {
+                self.edit = None;
+                Outcome::Nothing
+            }
+            Some(Hit::Confirm) if left => self.confirm(),
+            _ => Outcome::Nothing,
+        }
+    }
+
+    /// Gives the keyboard to a dialog field. A field that gets it anew takes its text selected.
+    fn focus(&mut self, focus: Focus) {
+        let Some(edit) = self.edit.as_mut() else { return };
+        if edit.focus != focus {
+            edit.focus = focus;
+            edit.field().focus();
+        }
+    }
+
+    /// "Confirm": the label as the dialog holds it, sent with the dialog closed.
+    fn confirm(&mut self) -> Outcome {
+        let Some(edit) = self.edit.take() else { return Outcome::Nothing };
+        Outcome::Label { name: edit.name.text, text: edit.text.text, icons: edit.icons }
+    }
+
+    /// Escape: the dialog is dropped, else the question goes back, else the window closes.
+    pub fn escape(&mut self) -> Outcome {
+        if self.edit.is_some() {
+            self.edit = None;
+            Outcome::Nothing
+        } else if self.asking {
+            self.asking = false;
+            Outcome::Nothing
+        } else {
+            Outcome::Close
+        }
+    }
+
+    /// Enter: in the name it confirms the dialog; in the description it adds a line break (when the text has room),
+    /// and a selected text is cleared first. Nothing without the dialog.
+    pub fn enter(&mut self) -> Outcome {
+        let Some(focus) = self.edit.as_ref().map(|e| e.focus) else { return Outcome::Nothing };
+        match focus {
+            Focus::Name => self.confirm(),
+            Focus::Text => {
+                if let Some(edit) = self.edit.as_mut() {
+                    if edit.text.selected {
+                        edit.text.text.clear();
+                        edit.text.selected = false;
+                    }
+                    if edit.text.text.len() < TEXT_BYTES {
+                        edit.text.text.push('\n');
+                    }
+                }
+                Outcome::Nothing
+            }
+        }
+    }
+
+    /// The cycle keys: the active page moves on by `step`, unless the dialog or the question is up.
+    pub fn cycle(&self, step: i32) -> Outcome {
+        if self.edit.is_some() || self.asking { Outcome::Nothing } else { Outcome::Page(step) }
+    }
+
+    /// Whether the dialog is open, so that the keys are its text (see [`Open::typed`]).
+    pub fn typing(&self) -> bool {
+        self.edit.is_some()
+    }
+
+    /// Types `text` into the dialog's field that has the keyboard. True when the dialog took it.
+    pub fn typed(&mut self, text: &str) -> bool {
+        let Some(edit) = self.edit.as_mut() else { return false };
+        edit.field().type_text(text);
+        true
+    }
+
+    /// Backspace in the dialog's field that has the keyboard. True when the dialog took it.
+    pub fn backspace(&mut self) -> bool {
+        let Some(edit) = self.edit.as_mut() else { return false };
+        edit.field().backspace();
+        true
+    }
+
+    /// Sets the dialog's icon `index` (1 to 4) to `icon`, or empties it. The icons stay in order. Nothing without the
+    /// dialog or for another index.
+    pub fn set_icon(&mut self, index: u32, icon: Option<BlueprintIcon>) {
+        let Some(edit) = self.edit.as_mut() else { return };
+        if !(1..=ICONS).contains(&index) {
+            return;
+        }
+        edit.icons.retain(|i| i.index != index);
+        if let Some(icon) = icon {
+            edit.icons.push(BlueprintIcon { index, ..icon });
+            edit.icons.sort_by_key(|i| i.index);
+        }
+    }
+
+    /// The place the hand's page came from, which the window shows the hand over (see [`Open::hand_from`]): set by a
+    /// take to the hand, cleared by a put.
+    pub fn hand_place(&self) -> Option<u32> {
+        self.hand_from
+    }
+}
+
+/// The window's width for a view.
+fn width_of(view: View) -> f64 {
+    match view {
+        View::Slots => SLOTS_WIDTH,
+        View::List | View::Grid => WIDTH,
+    }
+}
+
+/// The places a row holds: one in the list, six in the grid, ten in the slots.
+fn per_row(view: View) -> usize {
+    match view {
+        View::List => 1,
+        View::Grid => GRID_COLUMNS,
+        View::Slots => SLOTS_COLUMNS,
+    }
+}
+
+/// The pitch of the rows: 92 for the list, 106 for the grid, 40 for the slots.
+fn pitch(view: View) -> f64 {
+    match view {
+        View::List => LIST_PITCH,
+        View::Grid => GRID_PITCH_Y,
+        View::Slots => SLOT,
+    }
+}
+
+/// The rows `places` places make in a view.
+pub fn rows_of(view: View, places: u32) -> usize {
+    (places as usize).div_ceil(per_row(view))
+}
+
+/// The height of the frame above its rows, for `lines` lines beside the picture: 232, and 26 for each line beyond two.
+fn base_height(lines: usize) -> f64 {
+    BASE_HEIGHT + LINE_STEP * lines.saturating_sub(2) as f64
+}
+
+/// The rows that fit under the base in a frame `height` high.
+fn shown_rows(view: View, lines: usize, height: f64) -> usize {
+    ((height - base_height(lines)) / pitch(view)).floor().max(0.0) as usize
+}
+
+/// The frame's height for a view, `lines` lines beside the picture and `places` places: the planners' frame height
+/// (for the character's `slots`) or the base with the rows, whichever is the taller, and at most `room` (the screen's
+/// height less 153, in interface pixels).
+pub fn frame_height(view: View, slots: u32, lines: usize, places: u32, room: f64) -> f64 {
+    let rows = rows_of(view, places) as f64;
+    planner_window::frame_height(slots).max(base_height(lines) + rows * pitch(view)).min(room)
+}
+
+/// The close button: 24 square, 36 from the window's right edge and 8 from its top, as the other windows have it.
+fn close_box(width: f64) -> [f64; 4] {
+    [width - 36.0, 8.0, 24.0, 24.0]
+}
+
+/// A header or view button's rectangle: 28 square, its middle `from_right` from the window's right edge and `middle` down.
+fn button_rect(width: f64, from_right: f64, middle: f64) -> [f64; 4] {
+    [width - from_right - BUTTON / 2.0, middle - BUTTON / 2.0, BUTTON, BUTTON]
+}
+
+/// A header button's rectangle, by its hit.
+fn header_rect(width: f64, hit: Hit) -> Option<[f64; 4]> {
+    HEADER_BUTTONS.iter().find(|(h, _)| *h == hit).map(|(_, from_right)| button_rect(width, *from_right, HEADER_MIDDLE))
+}
+
+/// The right panel's rectangle, below its header band.
+fn right_panel(frame: &Frame) -> [f64; 4] {
+    let width = width_of(frame.view);
+    [RIGHT_X, PANEL_TOP, width - RIGHT_X - RIGHT_MARGIN, frame.height - PANEL_TOP - PANEL_BOTTOM]
+}
+
+/// The left panel's rectangle, the character's, below its header band.
+fn left_panel(frame: &Frame) -> [f64; 4] {
+    [LEFT_X, PANEL_TOP, LEFT_WIDTH, frame.height - PANEL_TOP - PANEL_BOTTOM]
+}
+
+/// The hit in the dialog (dialog pixels): its close button, name, description, icon slots and green button, else the
+/// dialog's panel within the dialog; None outside the dialog.
+fn edit_hit(p: (f64, f64)) -> Option<Hit> {
+    if inside(EDIT_CLOSE, p) {
+        return Some(Hit::EditClose);
+    }
+    if inside(EDIT_NAME, p) {
+        return Some(Hit::EditName);
+    }
+    if inside(EDIT_TEXT, p) {
+        return Some(Hit::EditText);
+    }
+    if let Some(n) = (1..=ICONS).find(|n| inside(edit_icon(*n), p)) {
+        return Some(Hit::EditIcon(n));
+    }
+    if inside(EDIT_CONFIRM, p) {
+        return Some(Hit::Confirm);
+    }
+    inside([0.0, 0.0, EDIT_WIDTH, EDIT_HEIGHT], p).then_some(Hit::EditPanel)
+}
+
+/// The hit in the delete question (its pixels): "Back", "Delete book", or the question elsewhere; None outside it.
+fn question_hit(p: (f64, f64)) -> Option<Hit> {
+    if inside(CONFIRM_BACK, p) {
+        Some(Hit::Back)
+    } else if inside(CONFIRM_DISCARD, p) {
+        Some(Hit::DeleteBook)
+    } else {
+        inside([0.0, 0.0, CONFIRM_WIDTH, CONFIRM_HEIGHT], p).then_some(Hit::Question)
+    }
+}
+
+/// The hint's text: the game's "Use __1__Mouse wheel__ to change active blueprint." with the modifier's word (`shift`, the
+/// game's word for Shift) in front of the wheel, and the control styling taken out.
+pub fn hint_from(raw: &str, shift: &str) -> String {
+    raw.replace("__CONTROL_STYLE_BEGIN__", "")
+        .replace("__CONTROL_STYLE_END__", "")
+        .replace("__1__", &format!("{shift} + "))
+}
+
+/// The part of a text that fits in `width`, with `…` at its end when it is cut. `measure` gives a text's width.
+pub fn cut_with_dots(text: &str, width: f64, mut measure: impl FnMut(&str) -> f64) -> String {
+    if measure(text) <= width {
+        return text.to_string();
+    }
+    let mut bounds: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
+    bounds.push(text.len());
+    let end = bounds.iter().rev().copied().find(|&i| measure(&format!("{}…", &text[..i])) <= width).unwrap_or(0);
+    format!("{}…", &text[..end])
+}
+
+/// The icons of a picture, in the box `rect` (interface pixels): the big picture's places (see `big_icon_rects`), scaled
+/// from the blueprint's 64 units to the box, in the order of the icons' indexes.
+fn big_icons_in(rect: [f64; 4], icons: &[BlueprintIcon]) -> Vec<([f64; 4], &BlueprintIcon)> {
+    let mut sorted: Vec<&BlueprintIcon> = icons.iter().collect();
+    sorted.sort_by_key(|i| i.index);
+    let k = rect[2] / ITEM_ICON[2];
+    big_icon_rects(sorted.len())
+        .into_iter()
+        .zip(sorted)
+        .map(|(r, icon)| {
+            let at = [rect[0] + (r[0] - ITEM_ICON[0]) * k, rect[1] + (r[1] - ITEM_ICON[1]) * k, r[2] * k, r[3] * k];
+            (at, icon)
+        })
+        .collect()
+}
+
+/// The picture of the book and its icons: the book's own icons over the book's picture, else the active page's picture
+/// and its icons, else the book's picture alone.
+fn picture_of<'a>(gui: &'a GuiDb, book: &'a [Layer], info: &'a BookPart) -> (Option<&'a Layer>, &'a [BlueprintIcon]) {
+    if !info.icons.is_empty() {
+        return (book.first(), &info.icons);
+    }
+    match info.pages.iter().find(|p| p.place == info.active) {
+        Some(page) => (gui.icons.get(&page.item).and_then(|l| l.first()), &page.icons),
+        None => (book.first(), &[]),
+    }
+}
+
+/// The header button's style, its picture and whether it is idle (drawn disabled).
+fn header_look(hit: Hit) -> (&'static str, &'static str, bool) {
+    match hit {
+        Hit::Copy => ("tool_button", "copy", false),
+        Hit::Upgrade => ("tool_button_green", "upgrade_blueprint", true),
+        Hit::Export => ("tool_button", "export", true),
+        _ => ("tool_button_red", "trash", false),
+    }
+}
+
+/// The key of a view's word in `[gui-blueprint-library]`, and its picture in the game's sprites.
+fn view_keys(view: View) -> (&'static str, &'static str) {
+    match view {
+        View::List => ("list-view", "list_view"),
+        View::Grid => ("grid-view", "grid_view"),
+        View::Slots => ("slots-view", "slots_view"),
+    }
+}
+
+/// The drawing's state: the window's place, its mouse, and the hovered look's glow kept for the end of the drawing.
+struct Paint<'a, 'b> {
+    ui: &'b mut Ui,
+    renderer: &'b mut Renderer,
+    gui: &'a GuiDb,
+    words: &'b Words,
+    place: Place,
+    out: &'b mut Vec<UiQuad>,
+    glow: Option<(&'a Look, [f64; 4])>,
+    hit: Option<Hit>,
+}
+
+impl<'a> Paint<'a, '_> {
+    /// A rectangle (interface pixels) on the screen.
+    fn screen(&self, rect: [f64; 4]) -> [f64; 4] {
+        to_screen(self.place, rect)
+    }
+
+    /// A look over `rect` with no glow.
+    fn plain(&mut self, look: &Look, rect: [f64; 4]) {
+        let at = self.screen(rect);
+        self.ui.look(self.out, look, at, self.place.1);
+    }
+
+    /// A look over `rect`; a hovered one's glow is kept for the end.
+    fn look(&mut self, look: &'a Look, rect: [f64; 4], hovered: bool) {
+        let at = self.screen(rect);
+        self.ui.slot_look(self.out, &mut self.glow, look, at, self.place.1, hovered);
+    }
+
+    /// A text in `font`, at `at` (interface pixels) aligned by `align` on its middle.
+    fn text(&mut self, font: &FontStyle, at: [f64; 2], align: Align, colour: [f32; 4], text: &str) {
+        text_in(self.ui, self.renderer, self.out, font, font.size, self.place, at, align, colour, text);
+    }
+
+    /// A heading in the name's font and the title colour, at `at` (interface pixels).
+    fn heading(&mut self, at: [f64; 2], text: &str) {
+        let gui = self.gui;
+        if let Some((font, size)) = name_font(gui) {
+            text_in(self.ui, self.renderer, self.out, font, size, self.place, at, Align::Left, TITLE_COLOUR, text);
+        }
+    }
+
+    /// The window: its frame, title, close button, the character's slots, the header, the picture and its lines, the hint
+    /// and the view buttons, and the pages.
+    fn window(&mut self, open: &Open, frame: &Frame, book: &'a [Layer], main: &'a [Slot], stack: Option<HandStack>) {
+        let gui = self.gui;
+        let s = self.place.1;
+        let width = width_of(frame.view);
+        let window = self.screen([0.0, 0.0, width, frame.height]);
+        inventory::frame(
+            self.ui,
+            self.out,
+            gui,
+            window,
+            &[self.screen(left_panel(frame)), self.screen(right_panel(frame))],
+            s,
+        );
+        let title = self.words.ui("gui-blueprint-library", "blueprint-book").to_string();
+        if let Some(font) = gui.fonts.get("heading-1") {
+            let at = [window[0] + 12.0 * s, window[1] + inventory::TITLE_MIDDLE * s];
+            inventory::label(self.ui, self.renderer, self.out, font, at, &title, TITLE_COLOUR, s);
+        }
+        let close = self.screen(close_box(width));
+        inventory::close_button(self.ui, self.out, gui, &mut self.glow, close, self.hit == Some(Hit::Close), s);
+        if let Some(frame_style) = gui.frames.get("subheader_frame") {
+            self.plain(&frame_style.look, [LEFT_X, PANEL_TOP, LEFT_WIDTH, HEADER]);
+            self.plain(&frame_style.look, [RIGHT_X, PANEL_TOP, width - RIGHT_X - RIGHT_MARGIN, HEADER]);
+        }
+        let character = self.words.ui("gui", "character").to_string();
+        self.heading([CHARACTER_X, CHARACTER_MIDDLE], &character);
+        self.main_slots(open, main, stack);
+        self.header(width, &title);
+        self.picture(open, book);
+        self.hint(open, width);
+        self.places(open, frame);
+    }
+
+    /// The character's main slots: the stacks as the character's window shows them, the held stack's slot as it does.
+    fn main_slots(&mut self, open: &Open, main: &'a [Slot], stack: Option<HandStack>) {
+        let gui = self.gui;
+        let s = self.place.1;
+        for n in 1..=open.slots {
+            let item = main.get(n as usize - 1).unwrap_or(&NO_SLOT);
+            let count = item.as_ref().map_or(0, |(_, c)| *c);
+            let hovered = self.hit == Some(Hit::Main(n));
+            let held = inventory::shown(stack, Role::Main, n, count);
+            let look = inventory::character_look(gui, false, hovered, held.selected);
+            let rect = self.screen(main_slot(n));
+            let cell = SlotDraw { role: Role::Main, rect, look, hovered, item, filter: None, held };
+            inventory::slot_cell(self.ui, self.renderer, self.out, gui, &mut self.glow, s, cell);
+        }
+    }
+
+    /// The header band: its title and the four buttons (export and upgrade drawn idle).
+    fn header(&mut self, width: f64, title: &str) {
+        let gui = self.gui;
+        let title_at = [CONTENT_X, HEADER_MIDDLE];
+        if let Some((font, size)) = name_font(gui) {
+            // The title has the room up to the first button (copy), less a gap.
+            let room = width - HEADER_BUTTONS[0].1 - BUTTON / 2.0 - CONTENT_X - 8.0;
+            let ui = &mut *self.ui;
+            let shown = fit_name(title, room.max(0.0), false, |t| f64::from(ui.text_width(font, size, t)));
+            self.heading(title_at, &shown);
+        }
+        for (hit, _) in HEADER_BUTTONS {
+            let (style_name, picture, idle) = header_look(hit);
+            let Some(style) = gui.buttons.get(style_name) else { continue };
+            let rect = header_rect(width, hit).unwrap_or([0.0; 4]);
+            let hovered = self.hit == Some(hit);
+            let look = if idle {
+                &style.disabled
+            } else if hovered {
+                &style.hovered
+            } else {
+                &style.normal
+            };
+            self.plain(look, rect);
+            if let Some(layer) = gui.sprites.get(picture) {
+                let at = self.screen(rect);
+                inventory::centred(self.ui, self.out, &inventory::fit(layer, PICTURE), at, self.place.1, 1.0);
+            }
+        }
+    }
+
+    /// The book's picture, and the lines beside it: "Inventory: Character", the books down to this one, and this one with
+    /// its pencil. The lines before the last are named as the game names an unnamed book.
+    fn picture(&mut self, open: &Open, book: &'a [Layer]) {
+        let gui = self.gui;
+        let s = self.place.1;
+        let (base, icons) = picture_of(gui, book, &open.info);
+        if let Some(layer) = base {
+            let at = self.screen(PICTURE_BOX);
+            inventory::centred(self.ui, self.out, &inventory::fit(layer, PICTURE_BOX[2]), at, s, 1.0);
+        }
+        for (rect, icon) in big_icons_in(PICTURE_BOX, icons) {
+            if let Some(layers) = gui.signal_icons.get(&signal_key(&icon.kind, &icon.name)) {
+                let at = self.screen(rect);
+                self.ui.icon(self.out, layers, [at[0], at[1]], s * rect[2] / ICON_UNITS, 1.0);
+            }
+        }
+        let character = format!("{}: {}", self.words.ui("gui", "inventory"), self.words.ui("gui", "character"));
+        let unnamed = self.words.ui("gui-blueprint-book", "unnamed-blueprint-book").to_string();
+        let mut lines: Vec<(String, bool)> = vec![(character, false)];
+        lines.extend((0..open.path.len()).map(|_| (unnamed.clone(), false)));
+        lines.push((open.last_name(self.words), true));
+        if let Some(font) = gui.fonts.get("default") {
+            for (depth, (text, is_last)) in lines.iter().enumerate() {
+                let at = [LINE_X + LINE_INDENT * depth as f64, LINE_MIDDLE + LINE_STEP * depth as f64];
+                let colour = if *is_last { TITLE_COLOUR } else { WHITE };
+                self.text(font, at, Align::Left, colour, text);
+            }
+        }
+        if let Some(style) = mini_button(gui) {
+            self.plain(&style.normal, open.pencil_rect());
+        }
+        if let Some(picture) = gui.sprites.get("rename_icon") {
+            let rect = self.screen(open.pencil_rect());
+            inventory::centred(self.ui, self.out, &inventory::fit(picture, PENCIL - 4.0), rect, s, 1.0);
+        }
+    }
+
+    /// The hint's line and the three view buttons, the chosen one selected.
+    fn hint(&mut self, open: &Open, width: f64) {
+        let gui = self.gui;
+        if let Some(font) = gui.fonts.get("default") {
+            let raw = self.words.ui("gui-blueprint-book", "scroll-to-change-active-specific");
+            let shift = self.words.ui("control-keys", SHIFT_KEY);
+            let text = hint_from(raw, shift);
+            self.text(font, [CONTENT_X, VIEW_MIDDLE], Align::Left, WHITE, &text);
+        }
+        for (view, from_right) in VIEWS {
+            let rect = button_rect(width, from_right, VIEW_MIDDLE);
+            let hovered = self.hit == Some(Hit::View(view));
+            let Some(style) = gui.buttons.get("tool_button") else { continue };
+            let look = if open.view == view {
+                &style.selected
+            } else if hovered {
+                &style.hovered
+            } else {
+                &style.normal
+            };
+            self.look(look, rect, hovered);
+            let (_, picture) = view_keys(view);
+            if let Some(layer) = gui.sprites.get(picture) {
+                let at = self.screen(rect);
+                inventory::centred(self.ui, self.out, &inventory::fit(layer, PICTURE), at, self.place.1, 1.0);
+            }
+        }
+    }
+
+    /// The places in view: each place's picture with its icons, the active page's green frame, the hand's place, and
+    /// in the list and the grid each page's name and description (or the name under it).
+    fn places(&mut self, open: &Open, frame: &Frame) {
+        let gui = self.gui;
+        let per = per_row(frame.view) as u32;
+        let first = frame.scroll as u32 * per + 1;
+        let last = ((frame.scroll + frame.shown) as u32 * per).min(open.places());
+        let Some(style) = gui.buttons.get("slot_button") else { return };
+        for n in first..=last {
+            let Some(square) = open.square(frame, n) else { continue };
+            let hovered = self.hit == Some(Hit::Place(n));
+            let look = if open.hand_from == Some(n) {
+                &style.selected
+            } else if hovered {
+                &style.hovered
+            } else {
+                &style.normal
+            };
+            self.look(look, square, hovered);
+            if open.hand_from == Some(n) {
+                if let Some(hand) = gui.sprites.get("hand_black") {
+                    let at = self.screen(square);
+                    inventory::centred(self.ui, self.out, &inventory::fit(hand, HAND_PICTURE), at, self.place.1, 1.0);
+                }
+            } else if let Some(page) = open.page(n) {
+                self.page_picture(page, square);
+                if open.info.active == n {
+                    self.active_frame(square);
+                }
+            }
+            self.page_text(open, frame, n, square);
+        }
+    }
+
+    /// A page's picture in its square: its item's picture filling it, and its icons over it.
+    fn page_picture(&mut self, page: &unleashed_protocol::BookPage, square: [f64; 4]) {
+        let gui = self.gui;
+        let s = self.place.1;
+        if let Some(layer) = gui.icons.get(&page.item).and_then(|l| l.first()) {
+            let at = self.screen(square);
+            let size = square[2] - 2.0 * SLOT_INSET;
+            inventory::centred(self.ui, self.out, &inventory::fit(layer, size), at, s, 1.0);
+        }
+        for (rect, icon) in big_icons_in(square, &page.icons) {
+            if let Some(layers) = gui.signal_icons.get(&signal_key(&icon.kind, &icon.name)) {
+                let at = self.screen(rect);
+                self.ui.icon(self.out, layers, [at[0], at[1]], s * rect[2] / ICON_UNITS, 1.0);
+            }
+        }
+    }
+
+    /// The green frame round a square, 4 wide.
+    fn active_frame(&mut self, square: [f64; 4]) {
+        let Some(white) = self.ui.white(self.renderer) else { return };
+        let [x, y, w, h] = square;
+        let t = ACTIVE_WIDTH;
+        for edge in [[x, y, w, t], [x, y + h - t, w, t], [x, y, t, h], [x + w - t, y, t, h]] {
+            Ui::fill(self.out, to_screen(self.place, edge), white, ACTIVE_GREEN);
+        }
+    }
+
+    /// A page's name and description in the list, its name under it in the grid, and a separator under each row of the
+    /// list.
+    fn page_text(&mut self, open: &Open, frame: &Frame, n: u32, square: [f64; 4]) {
+        let gui = self.gui;
+        match frame.view {
+            View::Slots => {}
+            View::List => {
+                let top = square[1] + LIST_NAME_OFFSET;
+                let room = width_of(frame.view) - RIGHT_MARGIN - LIST_NAME_X;
+                if let (Some(name), Some(font)) = (open.page_name(n, self.words), gui.fonts.get("default-bold")) {
+                    let ui = &mut *self.ui;
+                    let shown = fit_name(&name, room, false, |t| f64::from(ui.text_width(font, font.size, t)));
+                    self.text(font, [LIST_NAME_X, top], Align::Left, WHITE, &shown);
+                    if let Some(plain) = gui.fonts.get("default") {
+                        let text = open.page(n).map(|p| p.text.clone()).unwrap_or_default();
+                        let step = f64::from(plain.size) * 1.2;
+                        let ui = &mut *self.ui;
+                        let lines = description_lines(&text, false, 2, |t| ui.wrap(plain, plain.size, t, room as f32));
+                        for (i, line) in lines.iter().enumerate() {
+                            self.text(plain, [LIST_NAME_X, top + step * (i + 1) as f64], Align::Left, WHITE, line);
+                        }
+                    }
+                }
+                self.separator(square, frame);
+            }
+            View::Grid => {
+                let Some(name) = open.page_name(n, self.words) else { return };
+                let Some(font) = gui.fonts.get("default") else { return };
+                let ui = &mut *self.ui;
+                let shown = cut_with_dots(&name, GRID_PITCH_X - 4.0, |t| f64::from(ui.text_width(font, font.size, t)));
+                let at = [square[0] + square[2] / 2.0, square[1] + square[3] + 12.0];
+                self.text(font, at, Align::Centre, WHITE, &shown);
+            }
+        }
+    }
+
+    /// The thin line under a row of the list.
+    fn separator(&mut self, square: [f64; 4], frame: &Frame) {
+        let Some(white) = self.ui.white(self.renderer) else { return };
+        let width = width_of(frame.view) - RIGHT_MARGIN - LIST_NAME_X;
+        Ui::fill(
+            self.out,
+            to_screen(self.place, [LIST_NAME_X, square[1] + LIST_PITCH - 8.0, width, 1.0]),
+            white,
+            SEPARATOR,
+        );
+    }
+
+    /// The book's dialog: its frame, title, close button, the name and description fields, the book's picture, the four
+    /// icon slots and the green "Confirm".
+    fn dialog(&mut self, edit: &Edit, picture: Option<&'a Layer>, hit: Option<Hit>) {
+        let gui = self.gui;
+        let words = self.words;
+        let s = self.place.1;
+        let window = self.screen([0.0, 0.0, EDIT_WIDTH, EDIT_HEIGHT]);
+        inventory::frame(self.ui, self.out, gui, window, &[self.screen(EDIT_PANEL)], s);
+        let title = words.ui("gui-blueprint-library", "blueprint-book-edit");
+        if let Some(font) = gui.fonts.get("heading-1") {
+            let at = [window[0] + 12.0 * s, window[1] + EDIT_TITLE_MIDDLE * s];
+            inventory::label(self.ui, self.renderer, self.out, font, at, title, TITLE_COLOUR, s);
+        }
+        let close = self.screen(EDIT_CLOSE);
+        inventory::close_button(self.ui, self.out, gui, &mut self.glow, close, hit == Some(Hit::EditClose), s);
+        let labels = [
+            ("gui-tag-edit", "name", EDIT_NAME_MIDDLE),
+            ("gui-edit-label", "description", EDIT_DESCRIPTION_MIDDLE),
+            ("gui-tag-edit", "icon", EDIT_ICON_MIDDLE),
+        ];
+        if let Some(font) = gui.fonts.get("default-bold") {
+            for (section, key, middle) in labels {
+                let text = words.ui(section, key);
+                self.text(font, [EDIT_LABEL_X, middle], Align::Left, TITLE_COLOUR, text);
+            }
+        }
+        self.edit_name(edit);
+        self.edit_text(edit);
+        if let Some(layer) = picture {
+            let at = self.screen(EDIT_PICTURE);
+            inventory::centred(self.ui, self.out, &inventory::fit(layer, EDIT_PICTURE[2]), at, s, 1.0);
+        }
+        self.edit_icons(edit, hit);
+        if let Some(style) = gui.buttons.get("confirm_button") {
+            let hovered = hit == Some(Hit::Confirm);
+            let look = if hovered { &style.hovered } else { &style.normal };
+            self.plain(look, EDIT_CONFIRM);
+            if let Some(font) = gui.fonts.get(&style.font) {
+                let at = [EDIT_CONFIRM[0] + EDIT_CONFIRM[2] / 2.0, EDIT_CONFIRM[1] + EDIT_CONFIRM[3] / 2.0];
+                let colour = word_colour(&style.font_colours, false, hovered);
+                self.text(font, at, Align::Centre, colour, words.ui("gui", "confirm"));
+            }
+        }
+    }
+
+    /// The name field: its look (active while it has the keyboard) and its text, the end of it while typed in.
+    fn edit_name(&mut self, edit: &Edit) {
+        let gui = self.gui;
+        let Some(style) = gui.fields.get("search_popup_textfield") else { return };
+        let focused = edit.focus == Focus::Name;
+        self.plain(if focused { &style.active } else { &style.default }, EDIT_NAME);
+        if let Some(font) = gui.fonts.get(&style.font) {
+            let room = EDIT_NAME[2] - 8.0;
+            let ui = &mut *self.ui;
+            let shown = fit_name(&edit.name.text, room, focused, |t| f64::from(ui.text_width(font, font.size, t)));
+            let at = self.screen(EDIT_NAME);
+            inventory::field_text(self.ui, self.renderer, font, self.out, at, &shown, focused, self.place.1);
+        }
+    }
+
+    /// The description field: its look and its text wrapped in it, in black, with a cursor while typed in.
+    fn edit_text(&mut self, edit: &Edit) {
+        let gui = self.gui;
+        let Some(style) = gui.fields.get("search_popup_textfield") else { return };
+        let focused = edit.focus == Focus::Text;
+        self.plain(if focused { &style.active } else { &style.default }, EDIT_TEXT);
+        let Some(font) = gui.fonts.get(&style.font) else { return };
+        let width = (EDIT_TEXT[2] - 16.0) as f32;
+        let step = f64::from(font.size * 1.2);
+        let max = ((EDIT_TEXT[3] - 8.0) / step).floor().max(0.0) as usize;
+        let ui = &mut *self.ui;
+        let lines = description_lines(&edit.text.text, focused, max, |t| ui.wrap(font, font.size, t, width));
+        for (i, line) in lines.iter().enumerate() {
+            let at = [EDIT_TEXT[0] + 8.0, EDIT_TEXT[1] + 8.0 + step * i as f64];
+            self.text(font, at, Align::Left, BLACK, line);
+        }
+    }
+
+    /// The dialog's four icon slots, each with its icon (its index's, as the label holds it).
+    fn edit_icons(&mut self, edit: &Edit, hit: Option<Hit>) {
+        let gui = self.gui;
+        let s = self.place.1;
+        for n in 1..=ICONS {
+            let rect = edit_icon(n);
+            let hovered = hit == Some(Hit::EditIcon(n));
+            if let Some(style) = gui.buttons.get("inventory_slot") {
+                let look = if hovered { &style.hovered } else { &style.normal };
+                self.look(look, rect, hovered);
+            }
+            let layers = icon_in(&edit.icons, n).and_then(|i| gui.signal_icons.get(&signal_key(&i.kind, &i.name)));
+            if let Some(layers) = layers {
+                let at = self.screen(rect);
+                self.ui.icon_in_slot(self.out, layers, at, s);
+            }
+        }
+    }
+}
+
+/// The character's slot that holds nothing: the main slots past the character's stacks are drawn as this.
+static NO_SLOT: Slot = None;
+
+/// Draws the book's window, and its dialog when it is open, and its question when it asks, into `out`. `book` is the book's
+/// item's picture (its layers), `main` the character's main inventory and `stack` the stack the hand has taken out of it.
+/// `screen` and `ui_scale` are the ones the window is placed by (see [`Open::window`]), and `hit` is what the mouse is over.
+#[allow(clippy::too_many_arguments)]
+pub fn draw<'a>(
+    ui: &mut Ui,
+    renderer: &mut Renderer,
+    gui: &'a GuiDb,
+    words: &Words,
+    open: &Open,
+    book: &'a [Layer],
+    main: &'a [Slot],
+    stack: Option<HandStack>,
+    screen: (u32, u32),
+    ui_scale: f64,
+    hit: Option<Hit>,
+    out: &mut Vec<UiQuad>,
+) {
+    let frame = open.frame(screen, ui_scale);
+    let window_glow = {
+        let mut paint = Paint {
+            ui: &mut *ui,
+            renderer: &mut *renderer,
+            gui,
+            words,
+            place: frame.place,
+            out: &mut *out,
+            glow: None,
+            hit,
+        };
+        paint.window(open, &frame, book, main, stack);
+        paint.glow
+    };
+    if let Some(edit) = &open.edit {
+        let place = edit_place(screen, ui_scale);
+        let picture = book.first();
+        let mut paint =
+            Paint { ui: &mut *ui, renderer: &mut *renderer, gui, words, place, out: &mut *out, glow: None, hit };
+        paint.dialog(edit, picture, hit);
+        let glow = paint.glow;
+        if let Some((look, at)) = glow {
+            ui.glow(out, look, at, place.1);
+        }
+    }
+    if open.asking {
+        let place = confirm_place(screen, ui_scale);
+        let question = words.ui("gui-blueprint-book", "confirm-blueprint-book-deletion");
+        let discard = words.ui("gui-blueprint-book", "delete-blueprint-book");
+        draw_question(
+            ui,
+            renderer,
+            gui,
+            words,
+            place,
+            question,
+            discard,
+            hit == Some(Hit::Back),
+            hit == Some(Hit::DeleteBook),
+            out,
+        );
+    }
+    if let Some((look, at)) = window_glow {
+        ui.glow(out, look, at, frame.place.1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The test screen: 1856 by 1016 at scale 1, as the game's measures are.
+    const SCREEN: (u32, u32) = (1856, 1016);
+
+    fn icon(index: u32, name: &str) -> BlueprintIcon {
+        BlueprintIcon { index, kind: "item".into(), name: name.into(), quality: "normal".into() }
+    }
+
+    fn page(place: u32, item: &str, label: &str) -> BookPage {
+        BookPage { place, item: item.into(), label: label.into(), text: String::new(), icons: Vec::new(), set: true }
+    }
+
+    /// A book (slot 2) with `pages` at their places, its last used place `size` and its `active` place.
+    fn book(pages: Vec<BookPage>, size: u32, active: u32) -> BookPart {
+        BookPart { q: 1, slot: 2, name: "Book".into(), active, size, pages, part: 1, parts: 1, ..BookPart::default() }
+    }
+
+    /// A book window of the given pages (three, places 1 to 3, with a gap at 2 when `gap`) in the list.
+    fn open(view: View) -> Open {
+        let pages = vec![page(1, "transport-belt", "Belts"), page(3, "iron-chest", "")];
+        Open::new(book(pages, 3, 1), Vec::new(), 90, view)
+    }
+
+    fn none() -> ModifiersState {
+        ModifiersState::empty()
+    }
+
+    fn shift() -> ModifiersState {
+        ModifiersState::SHIFT
+    }
+
+    fn ctrl() -> ModifiersState {
+        ModifiersState::CONTROL
+    }
+
+    /// The centre of a window rectangle (interface pixels).
+    fn centre(rect: [f64; 4]) -> [f64; 2] {
+        [rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0]
+    }
+
+    /// The hit at a window point (interface pixels) at scale 1 on the test screen.
+    fn hit_at(open: &Open, p: [f64; 2]) -> Option<Hit> {
+        let place = open.window(SCREEN, 1.0);
+        let q = to_screen(place, [p[0], p[1], 0.0, 0.0]);
+        open.hit((q[0], q[1]), SCREEN, 1.0)
+    }
+
+    /// The hit at a point of the dialog (dialog pixels) at scale 1, with the dialog open.
+    fn dialog_hit(p: [f64; 2]) -> Option<Hit> {
+        let q = to_screen(edit_place(SCREEN, 1.0), [p[0], p[1], 0.0, 0.0]);
+        let mut open = open(View::List);
+        open.edit = Some(open.new_edit());
+        open.hit((q[0], q[1]), SCREEN, 1.0)
+    }
+
+    /// The hit at a point of the question (its pixels) at scale 1.
+    fn question_at(open: &Open, p: [f64; 2]) -> Option<Hit> {
+        let q = to_screen(confirm_place(SCREEN, 1.0), [p[0], p[1], 0.0, 0.0]);
+        open.hit((q[0], q[1]), SCREEN, 1.0)
+    }
+
+    /// A book of `n` pages (places 1 to `n`, all with an item) in `view`, with the character's 90 main slots.
+    fn many(view: View, n: u32) -> Open {
+        let pages = (1..=n).map(|p| page(p, "iron-plate", "")).collect();
+        Open::new(book(pages, n, 1), Vec::new(), 90, view)
+    }
+
+    /// An open question.
+    fn asking(mut open: Open) -> Open {
+        open.asking = true;
+        open
+    }
+
+    #[test]
+    fn the_heights_follow_the_places_the_lines_and_the_screen() {
+        let room = 1016.0 - SCREEN_RESERVE;
+        // No pages: one place, the planners' height.
+        assert_eq!(frame_height(View::List, 90, 2, 1, room), 459.0);
+        // Three pages in the list: four rows, 600.
+        assert_eq!(frame_height(View::List, 90, 2, 4, room), 600.0);
+        // Five pages: six rows.
+        assert_eq!(frame_height(View::List, 90, 2, 6, room), 784.0);
+        // Thirty pages: thirty-one rows, more than the screen takes, so the room.
+        assert_eq!(frame_height(View::List, 90, 2, 31, room), room);
+        // A path of two: two more lines, 52 more.
+        assert_eq!(frame_height(View::List, 90, 4, 4, room), 652.0);
+        // The grid: six a row, so seven places are two rows (under the planners' height), 31 are six rows, 868, more
+        // than the room.
+        assert_eq!(frame_height(View::Grid, 90, 2, 7, room), 459.0);
+        assert_eq!(frame_height(View::Grid, 90, 2, 31, room), room);
+        // The slots: ten a row, 31 places are four rows, under the planners' height.
+        assert_eq!(frame_height(View::Slots, 90, 2, 31, room), 459.0);
+    }
+
+    #[test]
+    fn the_window_is_in_the_middle_and_as_wide_as_its_view() {
+        assert_eq!(open(View::List).window(SCREEN, 1.0), ([436.0, 208.0, 984.0, 600.0], 1.0));
+        let slots = open(View::Slots).window(SCREEN, 1.0);
+        assert_eq!((slots.0[0], slots.0[2]), (486.0, 884.0));
+    }
+
+    #[test]
+    fn the_window_scrolls_when_the_rows_do_not_fit() {
+        let pages: Vec<BookPage> = (1..=30).map(|n| page(n, "iron-plate", "")).collect();
+        let mut open = Open::new(book(pages, 30, 1), Vec::new(), 90, View::List);
+        // 31 rows, and 6 fit in the room of 863: the last 25 are scrolled past.
+        open.wheel(-50, SCREEN, 1.0);
+        assert_eq!(open.scroll, 25);
+        assert_eq!(open.window(SCREEN, 1.0).0[3], 863.0);
+        assert_eq!(hit_at(&open, [470.0, 222.0 + 10.0]), Some(Hit::Place(26)), "the first row in view is place 26");
+        assert_eq!(hit_at(&open, [470.0, 222.0 + 10.0 + 92.0 * 5.0]), Some(Hit::Place(31)));
+        open.wheel(1, SCREEN, 1.0);
+        assert_eq!(open.scroll, 24);
+        open.wheel(99, SCREEN, 1.0);
+        assert_eq!(open.scroll, 0, "and back to the top");
+    }
+
+    #[test]
+    fn the_hits_in_the_list_view() {
+        let open = open(View::List);
+        assert_eq!(hit_at(&open, [470.0, 240.0]), Some(Hit::Place(1)));
+        assert_eq!(hit_at(&open, [470.0, 240.0 + 92.0]), Some(Hit::Place(2)));
+        assert_eq!(hit_at(&open, [470.0, 240.0 + 92.0 * 3.0]), Some(Hit::Place(4)), "the empty place after the last");
+        assert_eq!(hit_at(&open, [470.0, 60.0]), Some(Hit::Panel), "above the places, the panel");
+        assert_eq!(hit_at(&open, [470.0, 240.0 + 92.0 * 4.0]), None, "below the panel, nothing");
+        assert_eq!(hit_at(&open, [900.0, 240.0]), Some(Hit::Place(1)), "the whole row is the place's");
+    }
+
+    #[test]
+    fn the_hits_in_the_grid_and_the_slots_views() {
+        // Thirty pages: five grid rows, all in view.
+        let grid = many(View::Grid, 30);
+        assert_eq!(hit_at(&grid, [461.0 + 84.0 * 5.0 + 10.0, 240.0]), Some(Hit::Place(6)));
+        assert_eq!(hit_at(&grid, [461.0 + 2.0 * 84.0 + 10.0, 240.0 + 106.0]), Some(Hit::Place(9)));
+        assert_eq!(hit_at(&grid, [461.0 + 10.0, 240.0 + 106.0 * 4.0]), Some(Hit::Place(25)), "the fifth row");
+        assert_eq!(hit_at(&grid, [461.0 + 84.0 * 5.0 + 10.0, 240.0 + 106.0 * 4.0]), Some(Hit::Place(30)));
+        // Four places: one grid row, and the fifth row is not there.
+        assert_eq!(hit_at(&open(View::Grid), [461.0 + 10.0, 240.0 + 106.0]), Some(Hit::Panel), "no second row");
+        let slots = open(View::Slots);
+        assert_eq!(hit_at(&slots, [460.0 + 5.0, 220.0 + 5.0]), Some(Hit::Place(1)));
+        assert_eq!(hit_at(&slots, [460.0 + 40.0 * 2.0 + 5.0, 220.0 + 5.0]), Some(Hit::Place(3)));
+        assert_eq!(hit_at(&slots, [460.0 + 40.0 * 3.0 + 5.0, 220.0 + 5.0]), Some(Hit::Place(4)), "the empty place");
+        assert_eq!(hit_at(&slots, [460.0 + 40.0 * 4.0 + 5.0, 220.0 + 5.0]), Some(Hit::Panel), "no fifth place");
+    }
+
+    #[test]
+    fn the_header_the_views_the_character_and_the_close_button_are_hit() {
+        let open = open(View::List);
+        assert_eq!(hit_at(&open, centre(close_box(WIDTH))), Some(Hit::Close));
+        assert_eq!(hit_at(&open, centre(main_slot(1))), Some(Hit::Main(1)));
+        assert_eq!(hit_at(&open, centre(button_rect(WIDTH, 115.0, 57.0))), Some(Hit::Copy));
+        assert_eq!(hit_at(&open, centre(button_rect(WIDTH, 83.0, 57.0))), Some(Hit::Upgrade));
+        assert_eq!(hit_at(&open, centre(button_rect(WIDTH, 50.0, 57.0))), Some(Hit::Export));
+        assert_eq!(hit_at(&open, centre(button_rect(WIDTH, 18.0, 57.0))), Some(Hit::Delete));
+        assert_eq!(hit_at(&open, centre(button_rect(WIDTH, 83.0, 189.0))), Some(Hit::View(View::List)));
+        assert_eq!(hit_at(&open, centre(button_rect(WIDTH, 50.0, 189.0))), Some(Hit::View(View::Grid)));
+        assert_eq!(hit_at(&open, centre(button_rect(WIDTH, 18.0, 189.0))), Some(Hit::View(View::Slots)));
+        assert_eq!(hit_at(&open, [700.0, 60.0]), Some(Hit::Panel));
+        assert_eq!(open.hit((0.0, 0.0), SCREEN, 1.0), None, "outside the window");
+    }
+
+    #[test]
+    fn the_last_line_and_its_pencil_are_hit() {
+        let mut open = open(View::List);
+        open.name_w = 100.0;
+        // Two lines: the book's name is the second, at x 526 on middle y 120.
+        assert_eq!(hit_at(&open, [540.0, 120.0]), Some(Hit::Name));
+        assert_eq!(hit_at(&open, [526.0 + 100.0 + 4.0 + 8.0, 120.0]), Some(Hit::Pencil));
+        // A path of one: the last line is one further in and one line lower.
+        open.path = vec![4];
+        open.info.size = 0;
+        assert_eq!(hit_at(&open, [542.0, 146.0]), Some(Hit::Name));
+    }
+
+    #[test]
+    fn the_view_changes_and_the_scroll_goes_back_to_the_top() {
+        let mut open = open(View::List);
+        open.scroll = 0;
+        assert_eq!(
+            open.press(Some(Hit::View(View::Grid)), MouseButton::Left, none(), HandItem::Empty),
+            Outcome::View(View::Grid)
+        );
+        assert_eq!(open.view, View::Grid);
+        assert_eq!(
+            open.press(Some(Hit::View(View::Slots)), MouseButton::Right, none(), HandItem::Empty),
+            Outcome::Nothing
+        );
+    }
+
+    #[test]
+    fn the_dialog_and_the_question_are_hit_by_their_parts() {
+        assert_eq!(dialog_hit([100.0, 85.0]), Some(Hit::EditName));
+        assert_eq!(dialog_hit([100.0, 150.0]), Some(Hit::EditText));
+        assert_eq!(dialog_hit([110.0, 320.0]), Some(Hit::EditIcon(1)));
+        assert_eq!(dialog_hit([400.0, 390.0]), Some(Hit::Confirm));
+        assert_eq!(dialog_hit([474.0, 20.0]), Some(Hit::EditClose));
+        assert_eq!(dialog_hit([200.0, 280.0]), Some(Hit::EditPanel));
+        let open = asking(open(View::List));
+        assert_eq!(question_at(&open, [30.0, 100.0]), Some(Hit::Back));
+        assert_eq!(question_at(&open, [200.0, 100.0]), Some(Hit::DeleteBook));
+        assert_eq!(question_at(&open, [150.0, 20.0]), Some(Hit::Question));
+        assert_eq!(question_at(&open, [400.0, 20.0]), None, "outside the question, nothing");
+    }
+
+    #[test]
+    fn a_left_click_on_a_page_with_nothing_in_the_hand_takes_it_to_the_hand() {
+        let mut open = open(View::List);
+        assert_eq!(
+            open.press(Some(Hit::Place(1)), MouseButton::Left, none(), HandItem::Empty),
+            Outcome::Take(vec![1], BookTake::Hand)
+        );
+        assert_eq!(open.hand_from, Some(1), "the hand shows over the place it came from");
+        assert_eq!(open.hand_place(), Some(1));
+    }
+
+    #[test]
+    fn a_right_click_on_a_page_opens_it_and_an_empty_place_does_nothing() {
+        let mut open = open(View::List);
+        assert_eq!(
+            open.press(Some(Hit::Place(1)), MouseButton::Right, none(), HandItem::Empty),
+            Outcome::OpenPage(vec![1], "transport-belt".into())
+        );
+        assert_eq!(open.press(Some(Hit::Place(2)), MouseButton::Right, none(), HandItem::Empty), Outcome::Nothing);
+        assert_eq!(open.press(Some(Hit::Place(2)), MouseButton::Left, none(), HandItem::Empty), Outcome::Nothing);
+    }
+
+    #[test]
+    fn shift_takes_one_page_and_ctrl_takes_every_page_of_its_kind_with_either_button() {
+        let mut open = open(View::List);
+        assert_eq!(
+            open.press(Some(Hit::Place(1)), MouseButton::Left, shift(), HandItem::Empty),
+            Outcome::Take(vec![1], BookTake::One)
+        );
+        assert_eq!(
+            open.press(Some(Hit::Place(1)), MouseButton::Right, shift(), HandItem::Empty),
+            Outcome::Take(vec![1], BookTake::One)
+        );
+        assert_eq!(
+            open.press(Some(Hit::Place(3)), MouseButton::Left, ctrl(), HandItem::Empty),
+            Outcome::Take(vec![3], BookTake::All)
+        );
+        assert_eq!(
+            open.press(Some(Hit::Place(3)), MouseButton::Right, ctrl(), HandItem::Empty),
+            Outcome::Take(vec![3], BookTake::All)
+        );
+        assert_eq!(open.hand_from, None, "a take to the inventory does not use the hand's place");
+    }
+
+    #[test]
+    fn a_path_is_the_book_s_path_and_the_place() {
+        let mut open = open(View::List);
+        open.path = vec![4];
+        assert_eq!(
+            open.press(Some(Hit::Place(1)), MouseButton::Right, none(), HandItem::Empty),
+            Outcome::OpenPage(vec![4, 1], "transport-belt".into())
+        );
+    }
+
+    #[test]
+    fn a_planner_in_the_hand_is_put_into_any_place_with_any_keys_and_a_right_click_does_nothing() {
+        let mut open = open(View::List);
+        assert_eq!(
+            open.press(Some(Hit::Place(2)), MouseButton::Left, none(), HandItem::Planner(-1)),
+            Outcome::Put { place: 2, from: -1 }
+        );
+        assert_eq!(
+            open.press(Some(Hit::Place(1)), MouseButton::Left, shift(), HandItem::Planner(5)),
+            Outcome::Put { place: 1, from: 5 }
+        );
+        assert_eq!(open.press(Some(Hit::Place(1)), MouseButton::Right, none(), HandItem::Planner(5)), Outcome::Nothing);
+    }
+
+    #[test]
+    fn a_thing_that_is_no_planner_in_the_hand_is_refused_on_a_place() {
+        let mut open = open(View::List);
+        assert_eq!(open.press(Some(Hit::Place(1)), MouseButton::Left, none(), HandItem::Other), Outcome::Refused);
+        assert_eq!(open.press(Some(Hit::Place(2)), MouseButton::Left, none(), HandItem::Other), Outcome::Refused);
+        assert_eq!(open.press(Some(Hit::Place(1)), MouseButton::Right, none(), HandItem::Other), Outcome::Nothing);
+    }
+
+    #[test]
+    fn a_main_slot_is_the_character_s_unless_a_shift_or_ctrl_left_click_moves_a_stack_in() {
+        let mut open = open(View::List);
+        assert_eq!(open.press(Some(Hit::Main(4)), MouseButton::Left, none(), HandItem::Empty), Outcome::Main(4));
+        assert_eq!(open.press(Some(Hit::Main(4)), MouseButton::Left, shift(), HandItem::Empty), Outcome::MoveIn(4));
+        assert_eq!(open.press(Some(Hit::Main(4)), MouseButton::Left, ctrl(), HandItem::Other), Outcome::MoveIn(4));
+        assert_eq!(open.press(Some(Hit::Main(4)), MouseButton::Right, shift(), HandItem::Empty), Outcome::Main(4));
+        assert_eq!(open.press(Some(Hit::Main(2)), MouseButton::Left, shift(), HandItem::Planner(-1)), Outcome::Main(2));
+    }
+
+    #[test]
+    fn each_hand_item_gives_its_outcome_on_a_page() {
+        let mut open = open(View::List);
+        let cases = [
+            (HandItem::Empty, Outcome::Take(vec![1], BookTake::Hand)),
+            (HandItem::Planner(-1), Outcome::Put { place: 1, from: -1 }),
+            (HandItem::Other, Outcome::Refused),
+        ];
+        for (hand, outcome) in cases {
+            assert_eq!(open.press(Some(Hit::Place(1)), MouseButton::Left, none(), hand), outcome, "{hand:?}");
+        }
+    }
+
+    #[test]
+    fn the_copy_button_and_the_close_button_act_and_the_upgrade_and_export_do_nothing() {
+        let mut open = open(View::List);
+        assert_eq!(open.press(Some(Hit::Copy), MouseButton::Left, none(), HandItem::Empty), Outcome::Copy);
+        assert_eq!(open.press(Some(Hit::Close), MouseButton::Left, none(), HandItem::Empty), Outcome::Close);
+        assert_eq!(open.press(Some(Hit::Upgrade), MouseButton::Left, none(), HandItem::Empty), Outcome::Nothing);
+        assert_eq!(open.press(Some(Hit::Export), MouseButton::Left, none(), HandItem::Empty), Outcome::Nothing);
+    }
+
+    #[test]
+    fn the_delete_question_asks_back_and_deletes_and_closes_after_its_button() {
+        let mut open = open(View::List);
+        assert_eq!(open.press(Some(Hit::Delete), MouseButton::Left, none(), HandItem::Empty), Outcome::Nothing);
+        assert!(open.asking);
+        // While it asks, a page is not clicked.
+        assert_eq!(open.press(Some(Hit::Place(1)), MouseButton::Left, none(), HandItem::Empty), Outcome::Nothing);
+        assert_eq!(open.press(Some(Hit::Copy), MouseButton::Left, none(), HandItem::Empty), Outcome::Nothing);
+        assert_eq!(open.press(Some(Hit::DeleteBook), MouseButton::Left, none(), HandItem::Empty), Outcome::Delete);
+        assert_eq!(open.press(Some(Hit::Back), MouseButton::Left, none(), HandItem::Empty), Outcome::Nothing);
+        assert!(!open.asking, "Back goes back to the window");
+        assert_eq!(open.press(Some(Hit::Delete), MouseButton::Right, none(), HandItem::Empty), Outcome::Nothing);
+        assert!(!open.asking, "only the left button asks");
+    }
+
+    #[test]
+    fn escape_drops_the_dialog_then_the_question_then_closes_the_window() {
+        let mut open = open(View::List);
+        open.asking = true;
+        open.edit = Some(open.new_edit());
+        assert_eq!(open.escape(), Outcome::Nothing);
+        assert!(open.edit.is_none(), "the dialog first");
+        assert!(open.asking);
+        assert_eq!(open.escape(), Outcome::Nothing);
+        assert!(!open.asking, "then the question");
+        assert_eq!(open.escape(), Outcome::Close, "then the window");
+    }
+
+    #[test]
+    fn the_dialog_confirms_the_label_with_its_icons_in_order() {
+        let mut open = open(View::List);
+        open.info.name = String::new();
+        assert_eq!(open.press(Some(Hit::Pencil), MouseButton::Left, none(), HandItem::Empty), Outcome::Nothing);
+        assert!(open.typing());
+        assert!(open.typed("Loaf"));
+        // Icon 3 and icon 1 (its index is the slot's, whatever the icon said); index 5 is no slot.
+        open.set_icon(3, Some(icon(3, "iron-plate")));
+        open.set_icon(1, Some(icon(9, "transport-belt")));
+        open.set_icon(5, Some(icon(5, "gear")));
+        assert_eq!(
+            open.press(Some(Hit::Confirm), MouseButton::Left, none(), HandItem::Empty),
+            Outcome::Label {
+                name: "Loaf".into(),
+                text: String::new(),
+                icons: vec![icon(1, "transport-belt"), icon(3, "iron-plate")],
+            }
+        );
+        assert!(open.edit.is_none(), "confirming closes the dialog");
+    }
+
+    #[test]
+    fn enter_in_the_name_confirms_and_the_icon_of_a_slot_is_picked_or_emptied() {
+        let mut open = open(View::List);
+        open.info.name = String::new();
+        open.press(Some(Hit::Name), MouseButton::Left, none(), HandItem::Empty);
+        open.typed("Loaf");
+        open.set_icon(2, Some(icon(2, "iron-plate")));
+        assert_eq!(open.press(Some(Hit::EditIcon(2)), MouseButton::Left, none(), HandItem::Empty), Outcome::Pick(2));
+        assert_eq!(open.press(Some(Hit::EditIcon(2)), MouseButton::Right, none(), HandItem::Empty), Outcome::Nothing);
+        assert!(open.edit.as_ref().is_some_and(|e| e.icons.is_empty()), "a right click empties the slot");
+        assert_eq!(open.enter(), Outcome::Label { name: "Loaf".into(), text: String::new(), icons: Vec::new() });
+        assert!(open.edit.is_none());
+    }
+
+    #[test]
+    fn the_cycle_keys_give_a_page_step_unless_a_dialog_or_the_question_is_up() {
+        let mut open = open(View::List);
+        assert_eq!(open.cycle(1), Outcome::Page(1));
+        assert_eq!(open.cycle(-1), Outcome::Page(-1));
+        open.asking = true;
+        assert_eq!(open.cycle(1), Outcome::Nothing);
+    }
+
+    #[test]
+    fn an_answer_for_another_slot_is_kept_and_a_missing_book_closes_the_window() {
+        let mut open = open(View::List);
+        let mut other = book(Vec::new(), 0, 0);
+        other.slot = 7;
+        assert!(open.answer(other));
+        assert_eq!(open.info.slot, 2, "another slot's answer changes nothing");
+        let mut gone = book(Vec::new(), 0, 0);
+        gone.missing = true;
+        assert!(!open.answer(gone));
+        let fresh = book(vec![page(2, "gear", "")], 2, 2);
+        assert!(open.answer(fresh));
+        assert_eq!(open.info.size, 2);
+    }
+
+    #[test]
+    fn a_cut_text_ends_in_dots_on_a_character_boundary() {
+        let measure = |t: &str| t.chars().count() as f64 * 10.0;
+        assert_eq!(cut_with_dots("abc", 50.0, measure), "abc");
+        assert_eq!(cut_with_dots("abcdefgh", 50.0, measure), "abcd…");
+        assert_eq!(cut_with_dots("abcdefgh", 10.0, measure), "…");
+    }
+
+    #[test]
+    fn the_hint_has_the_modifier_in_front_of_the_wheel() {
+        let raw = "Use __CONTROL_STYLE_BEGIN____1__Mouse wheel__CONTROL_STYLE_END__ to change active blueprint.";
+        assert_eq!(hint_from(raw, "Shift"), "Use Shift + Mouse wheel to change active blueprint.");
+    }
+
+    #[test]
+    fn the_big_icons_of_a_picture_are_placed_in_its_box_and_scaled_from_the_blueprint_s() {
+        let box_ = [459.0, 78.0, 64.0, 64.0];
+        assert!(big_icons_in(box_, &[]).is_empty());
+        let gear = [icon(1, "gear")];
+        let one = big_icons_in(box_, &gear);
+        assert_eq!(one.len(), 1);
+        assert_eq!(one[0].0, [459.0 + 9.0, 78.0 + 9.0, 46.0, 46.0]);
+        // Two icons: the two places in the order of their indexes, as the blueprint's picture has them.
+        let pair = [icon(2, "gear"), icon(1, "iron-plate")];
+        let two = big_icons_in(box_, &pair);
+        assert_eq!(two[0].1.name, "iron-plate");
+        assert_eq!(two[0].0, [459.0, 78.0, 32.0, 32.0]);
+        assert_eq!(two[1].0, [459.0 + 32.0, 78.0, 32.0, 32.0]);
+        // A page's 76 square scales the same places.
+        let page = big_icons_in([0.0, 0.0, 76.0, 76.0], &gear);
+        assert!((page[0].0[2] - 46.0 * 76.0 / 64.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn the_parts_of_the_script_are_where_they_are_drawn() {
+        let open = open(View::List);
+        assert_eq!(open.part_rect(Hit::Close, SCREEN, 1.0), Some((close_box(WIDTH), Plane::Window)));
+        assert_eq!(open.part_rect(Hit::Back, SCREEN, 1.0), Some((CONFIRM_BACK, Plane::Question)));
+        assert_eq!(open.part_rect(Hit::EditName, SCREEN, 1.0), Some((EDIT_NAME, Plane::Edit)));
+        let (rect, plane) = open.part_rect(Hit::Place(1), SCREEN, 1.0).expect("the page is in view");
+        assert_eq!((rect, plane), (open.cell_rect(&open.frame(SCREEN, 1.0), 1).unwrap(), Plane::Window));
+        assert_eq!(open.part_rect(Hit::Place(31), SCREEN, 1.0), None, "a place not in view has no part");
+        assert_eq!(open.hit_rect(Hit::Copy, SCREEN, 1.0), Some(button_rect(WIDTH, 115.0, 57.0)));
+        assert_eq!(open.hit_rect(Hit::Place(2), SCREEN, 1.0).map(|r| r[1]), Some(314.0));
+    }
+
+    #[test]
+    fn a_tip_is_a_page_s_name_else_its_item_and_a_button_s_words() {
+        let words = Words::default();
+        let open = open(View::List);
+        assert!(matches!(open.tip_subject(Hit::Place(1), &words, &[]), Some(Subject::Title(t)) if t == "Belts"));
+        assert!(matches!(open.tip_subject(Hit::Place(3), &words, &[]), Some(Subject::Item(_))));
+        assert_eq!(open.tip_subject(Hit::Place(2), &words, &[]), None, "an empty place has no tip");
+        assert!(matches!(open.tip_subject(Hit::Copy, &words, &[]), Some(Subject::Text(_))));
+        assert!(matches!(open.tip_subject(Hit::View(View::Grid), &words, &[]), Some(Subject::Text(_))));
+        assert_eq!(open.tip_subject(Hit::Main(1), &words, &[None]), None);
+    }
+
+    #[test]
+    fn a_page_in_the_hand_is_shown_at_its_place_until_a_put() {
+        let mut open = open(View::List);
+        open.press(Some(Hit::Place(1)), MouseButton::Left, none(), HandItem::Empty);
+        assert_eq!(open.hand_place(), Some(1));
+        open.press(Some(Hit::Place(2)), MouseButton::Left, none(), HandItem::Planner(-1));
+        assert_eq!(open.hand_place(), None, "a put clears the hand's place");
+    }
+
+    #[test]
+    fn the_rows_and_the_shown_rows_follow_the_view() {
+        assert_eq!(rows_of(View::Grid, 7), 2);
+        assert_eq!(rows_of(View::Slots, 11), 2);
+        assert_eq!(rows_of(View::List, 4), 4);
+        assert_eq!(shown_rows(View::Grid, 2, 459.0), 2, "the planners' 459 has room for two grid rows");
+    }
+}

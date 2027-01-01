@@ -112,28 +112,28 @@ const MAP_VISIBLE: usize = 8;
 const MAP_PER_ROW: usize = 4;
 const PAIR_STEP: f64 = 320.0 / 3.0;
 /// The dialog: 498 by 425, in the middle of the screen. Its panel is at (12, 38), 474 wide and 331 high.
-const EDIT_WIDTH: f64 = 498.0;
-const EDIT_HEIGHT: f64 = 425.0;
-const EDIT_TITLE_MIDDLE: f64 = 17.0;
-const EDIT_PANEL: [f64; 4] = [12.0, 38.0, 474.0, 331.0];
-const EDIT_CLOSE: [f64; 4] = [EDIT_WIDTH - 36.0, 8.0, 24.0, 24.0];
+pub(crate) const EDIT_WIDTH: f64 = 498.0;
+pub(crate) const EDIT_HEIGHT: f64 = 425.0;
+pub(crate) const EDIT_TITLE_MIDDLE: f64 = 17.0;
+pub(crate) const EDIT_PANEL: [f64; 4] = [12.0, 38.0, 474.0, 331.0];
+pub(crate) const EDIT_CLOSE: [f64; 4] = [EDIT_WIDTH - 36.0, 8.0, 24.0, 24.0];
 /// The labels at x 23: "Name" on middle y 56, "Description" on 120, "Icon" on 276.
-const EDIT_LABEL_X: f64 = 23.0;
-const EDIT_NAME_MIDDLE: f64 = 56.0;
-const EDIT_DESCRIPTION_MIDDLE: f64 = 120.0;
-const EDIT_ICON_MIDDLE: f64 = 276.0;
+pub(crate) const EDIT_LABEL_X: f64 = 23.0;
+pub(crate) const EDIT_NAME_MIDDLE: f64 = 56.0;
+pub(crate) const EDIT_DESCRIPTION_MIDDLE: f64 = 120.0;
+pub(crate) const EDIT_ICON_MIDDLE: f64 = 276.0;
 /// The name field, the description field, the item's picture and the four icon slots (40 square, from (95, 305)).
-const EDIT_NAME: [f64; 4] = [23.0, 75.0, 452.0, 26.0];
-const EDIT_TEXT: [f64; 4] = [23.0, 139.0, 452.0, 118.0];
-const EDIT_PICTURE: [f64; 4] = [23.0, 294.0, 64.0, 64.0];
-const EDIT_ICONS_X: f64 = 95.0;
-const EDIT_ICONS_TOP: f64 = 305.0;
+pub(crate) const EDIT_NAME: [f64; 4] = [23.0, 75.0, 452.0, 26.0];
+pub(crate) const EDIT_TEXT: [f64; 4] = [23.0, 139.0, 452.0, 118.0];
+pub(crate) const EDIT_PICTURE: [f64; 4] = [23.0, 294.0, 64.0, 64.0];
+pub(crate) const EDIT_ICONS_X: f64 = 95.0;
+pub(crate) const EDIT_ICONS_TOP: f64 = 305.0;
 /// The green "Confirm" at (375, 381), 112 by 32.
-const EDIT_CONFIRM: [f64; 4] = [375.0, 381.0, 112.0, 32.0];
+pub(crate) const EDIT_CONFIRM: [f64; 4] = [375.0, 381.0, 112.0, 32.0];
 /// The longest name and description, in bytes, and the most icons a label has.
-const NAME_BYTES: usize = 200;
-const TEXT_BYTES: usize = 500;
-const ICONS: u32 = 4;
+pub(crate) const NAME_BYTES: usize = 200;
+pub(crate) const TEXT_BYTES: usize = 500;
+pub(crate) const ICONS: u32 = 4;
 /// The normal quality's name, and the comparator "=" a filter or a side without one takes.
 const NORMAL: &str = "normal";
 const EQUAL: &str = "=";
@@ -181,7 +181,7 @@ impl Edit {
     }
 
     /// The field that has the keyboard.
-    fn field(&mut self) -> &mut TextField {
+    pub(crate) fn field(&mut self) -> &mut TextField {
         match self.focus {
             Focus::Name => &mut self.name,
             Focus::Text => &mut self.text,
@@ -1119,7 +1119,7 @@ fn edit_hit(p: (f64, f64)) -> Option<Hit> {
 }
 
 /// The place of the dialog's icon slot `n` (1 to 4), in dialog pixels.
-fn edit_icon(n: u32) -> [f64; 4] {
+pub(crate) fn edit_icon(n: u32) -> [f64; 4] {
     [EDIT_ICONS_X + SLOT * (n - 1) as f64, EDIT_ICONS_TOP, SLOT, SLOT]
 }
 
