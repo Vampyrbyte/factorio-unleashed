@@ -206,10 +206,20 @@ impl Open {
             added = true;
         }
         if added {
-            self.starts = line_starts(&self.text, TEXT_WIDTH, &self.widths);
-            self.scroll = self.max_scroll();
+            self.rebreak_end();
         }
         added
+    }
+
+    /// Breaks the end of the text anew after it changed there, and shows the last lines. A change at the end moves no
+    /// break before the line above the last one, so that a key in a long text costs two lines and not the whole.
+    fn rebreak_end(&mut self) {
+        let keep = self.starts.len().saturating_sub(2);
+        let from = self.starts[keep];
+        self.starts.truncate(keep);
+        let end = line_starts(&self.text[from..], TEXT_WIDTH, &self.widths);
+        self.starts.extend(end.into_iter().map(|start| from + start));
+        self.scroll = self.max_scroll();
     }
 
     /// Takes the last character off an import's text, and shows the last lines after it. False (and no change) for an
@@ -218,8 +228,7 @@ impl Open {
         if !self.kind.editable() || self.text.pop().is_none() {
             return false;
         }
-        self.starts = line_starts(&self.text, TEXT_WIDTH, &self.widths);
-        self.scroll = self.max_scroll();
+        self.rebreak_end();
         true
     }
 
@@ -585,6 +594,23 @@ mod tests {
         let trailing = open("ab\n");
         assert_eq!(trailing.lines(), 2, "a text ending in a line break has an empty line after it");
         assert_eq!(trailing.line(1), "");
+    }
+
+    #[test]
+    fn typing_and_backspace_leave_the_lines_as_breaking_the_whole_text_does() {
+        let mut o = Open::new(Kind::Import, String::new(), 1.0, unit);
+        let whole = |o: &Open| line_starts(&o.text, TEXT_WIDTH, &o.widths);
+        let wide = |c| if c == 'W' { 400.0 } else { 100.0 };
+        for c in "aaaaaaaWWa\n\nbWbbbbbbb\n".chars() {
+            o.add_text(&c.to_string(), wide);
+            assert_eq!(o.starts, whole(&o), "after typing into {:?}", o.text);
+        }
+        o.add_text("WWWW\naaaaaaaaaaaa", wide);
+        assert_eq!(o.starts, whole(&o), "after a paste");
+        while o.backspace() {
+            assert_eq!(o.starts, whole(&o), "after Backspace to {:?}", o.text);
+        }
+        assert_eq!(o.lines(), 1, "an empty text has one line");
     }
 
     #[test]

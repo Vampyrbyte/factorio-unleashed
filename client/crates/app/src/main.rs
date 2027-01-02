@@ -4058,6 +4058,7 @@ impl App {
             || self.blueprint.is_some()
             || self.planner.is_some()
             || self.book.is_some()
+            || self.string.is_some()
     }
 
     /// Closes the chest window from the client's side (its close button, E, Escape, or the screen's silence): sends
@@ -4690,8 +4691,15 @@ impl App {
             return;
         }
         // A refused copy of a planner holds its tool at slot -1 as well (see `planner_outcome`).
-        if ok.refused
-            && let Some(game) = self.game.as_mut()
+        if ok.refused {
+            self.forget_empty_library();
+        }
+    }
+
+    /// Empties the hand when it waits for a library stack that isn't coming (a refused copy, a bad string): it is one of
+    /// the tools at slot -1 that has no contents yet. Anything else taken into the hand since stays.
+    fn forget_empty_library(&mut self) {
+        if let Some(game) = self.game.as_mut()
             && matches!(game.area.held, Some(Held::Tool(Tool::Blueprint | Tool::Deconstruct | Tool::Upgrade)))
             && game.area.slot == -1
             && game.area.print.is_none()
@@ -5647,13 +5655,19 @@ impl App {
 
     /// The import's "Import": an empty text keeps the window; a text that isn't ASCII sends nothing and shows the notice
     /// for a bad string. Otherwise the hand goes home and the library stack takes the text, as a copy does, and the
-    /// bridge is asked with a new number (`import_ask`). The window closes in every case but an empty text.
+    /// bridge is asked with a new number (`import_ask`). The window closes in every case but an empty text and an import
+    /// whose last one has no answer yet.
     fn string_import(&mut self, open: string_window::Open) {
         match string_window::import_of(&open.text) {
             string_window::Import::Empty => self.string = Some(open),
             string_window::Import::Bad => {
                 log::info!("string: bad string");
                 self.bad_string_notice();
+            }
+            // One import at a time: the hand waits for the answer to the last one.
+            string_window::Import::Send(_) if self.import_ask.is_some() => {
+                log::info!("string: the last import has no answer yet, so nothing is imported");
+                self.string = Some(open);
             }
             string_window::Import::Send(text) => {
                 log::info!("string: importing {} bytes, {}", text.len(), string_window::digest(&text));
@@ -5689,9 +5703,7 @@ impl App {
             string_window::Answer::BadString => {
                 log::info!("string: bad string");
                 self.bad_string_notice();
-                if let Some(game) = self.game.as_mut() {
-                    game.area.forget();
-                }
+                self.forget_empty_library();
             }
             string_window::Answer::Imported => {
                 log::info!("string: imported {}", ok.item);
@@ -6995,7 +7007,8 @@ impl App {
         if self.dialog_typed(code, text) {
             return true;
         }
-        if !self.character_covers() || !self.inventory.search_typing() {
+        // The other keys of an open string window are its own too (`string_take`), not the search's below it.
+        if self.string.is_some() || !self.character_covers() || !self.inventory.search_typing() {
             return false;
         }
         if let Some(code) = code {
