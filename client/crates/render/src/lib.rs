@@ -7,6 +7,7 @@
 //! comparing against the game's own screenshots: both go through one encoding path, so a capture
 //! is exactly what the window would show.
 
+mod chart_pass;
 pub mod game_shader;
 mod ghost_pass;
 mod light_pass;
@@ -24,6 +25,7 @@ use anyhow::{Context, Result, anyhow};
 use bytemuck::{Pod, Zeroable};
 use glam::DVec2;
 
+pub use chart_pass::{CHART_SLOTS, ChartDot, ChartPanel, ChartQuad};
 pub use sprite_pass::{
     AtlasRegion, SPRITE_ADDITIVE, SPRITE_AREA, SPRITE_DISC, SPRITE_DISPLAY, SPRITE_GHOST, SPRITE_GHOST_PLACED,
     SPRITE_LIGHT, SPRITE_MASKED, SPRITE_SHADOW, SPRITE_SMOOTH, SpriteInstance,
@@ -165,6 +167,8 @@ pub struct Renderer {
     overlay: overlay_pass::OverlayPass,
     /// The interface's pictures and their quads (see [`Renderer::set_ui`]).
     ui: ui_pass::UiPass,
+    /// The game's charts and the map's panels (see [`Renderer::set_charts`]).
+    charts: chart_pass::ChartPass,
     /// The lighting for the next frames drawn or captured.
     lighting: Lighting,
     /// The game's water shader, one pass per water effect, once [`Renderer::enable_water`] succeeds.
@@ -343,6 +347,7 @@ impl Renderer {
         let lights = LightPass::new(&device, &queue, config.format.remove_srgb_suffix());
         let overlay = overlay_pass::OverlayPass::new(&device, config.format.remove_srgb_suffix());
         let ui = ui_pass::UiPass::new(&device, config.format.remove_srgb_suffix());
+        let charts = chart_pass::ChartPass::new(&device, config.format.remove_srgb_suffix());
 
         Self {
             world,
@@ -352,6 +357,7 @@ impl Renderer {
             lights,
             overlay,
             ui,
+            charts,
             lighting: Lighting::default(),
             water: Vec::new(),
             water_mask: None,
@@ -400,6 +406,19 @@ impl Renderer {
     /// ones), and under the overlay. Kept until the next call; an empty list draws nothing.
     pub fn set_ui(&mut self, quads: &[UiQuad]) {
         self.ui.set(&self.device, &self.queue, quads);
+    }
+
+    /// Writes a chunk's chart picture (RGBA8, 32 by 32, row by row from the north-west) into `slot`, which is below
+    /// [`CHART_SLOTS`]. A slot past that is left out.
+    pub fn upload_chart(&mut self, slot: u32, pixels: &[u8; 4096]) {
+        self.charts.upload(&self.queue, slot, pixels);
+    }
+
+    /// Sets the map's panels from now on. `view` is drawn over the lit scene and under the interface's quads. `mini`
+    /// is drawn after the first `n` of the interface's quads, and before the rest (`n` is cut to the panel's number,
+    /// when there is one). None drops a panel. Kept until the next call.
+    pub fn set_charts(&mut self, view: Option<ChartPanel>, mini: Option<(usize, ChartPanel)>) {
+        self.charts.set(&self.device, &self.queue, view, mini);
     }
 
     /// Sets the night colour table: 256 x 16 RGBA8, as in the game's files (the pixel at (x, y) is
@@ -900,30 +919,38 @@ impl Renderer {
             let mut pass = begin(&mut encoder, "lighting", &frame_raw, false, 1);
             self.lights.apply(&self.device, &mut pass);
         }
-        // The interface's quads over the lit scene and under the overlay, in display values.
+        // The map's view over the lit scene, then the interface's quads over it and under the overlay, in display
+        // values. The minimap lies between two runs of the quads, and the panel's sprites over the quads before its
+        // number.
         {
             let frame_raw = frame.create_view(&wgpu::TextureViewDescriptor {
                 format: Some(frame.format().remove_srgb_suffix()),
                 ..Default::default()
             });
             self.ui.write_screen(&self.queue, size);
+            self.charts.write_screen(&self.queue, size);
+            self.charts.draw_view(&mut encoder, &frame_raw, size);
             let quads = self.ui.len();
-            match panel {
-                None => self.ui.draw(&mut encoder, &frame_raw, 0..quads),
-                Some(panel) => {
-                    // The panel's sprites lie over the quads before it and under the rest.
-                    let after = panel.after.min(quads as usize) as u32;
-                    self.ui.draw(&mut encoder, &frame_raw, 0..after);
-                    if let Some([x, y, w, h]) = panel_scissor(panel.rect, size) {
-                        let mut pass = begin(&mut encoder, "panel", &frame_raw, false, 1);
-                        pass.set_scissor_rect(x, y, w, h);
-                        let first = sprites.len() as u32;
-                        let end = first + self.panel_sprites.len() as u32;
-                        self.sprites.draw(&mut pass, &self.panel_camera_bind_group, first..end);
-                    }
-                    self.ui.draw(&mut encoder, &frame_raw, after..quads);
-                }
+            let after = panel.map_or(quads, |p| p.after.min(quads as usize) as u32);
+            let mut from = 0;
+            if let Some(mini) = self.charts.mini_at() {
+                // The minimap's number is never past the panel's.
+                let mini = mini.min(after as usize) as u32;
+                self.ui.draw(&mut encoder, &frame_raw, 0..mini);
+                self.charts.draw_mini(&mut encoder, &frame_raw, size);
+                from = mini;
             }
+            self.ui.draw(&mut encoder, &frame_raw, from..after);
+            if let Some(panel) = panel
+                && let Some([x, y, w, h]) = panel_scissor(panel.rect, size)
+            {
+                let mut pass = begin(&mut encoder, "panel", &frame_raw, false, 1);
+                pass.set_scissor_rect(x, y, w, h);
+                let first = sprites.len() as u32;
+                let end = first + self.panel_sprites.len() as u32;
+                self.sprites.draw(&mut pass, &self.panel_camera_bind_group, first..end);
+            }
+            self.ui.draw(&mut encoder, &frame_raw, after..quads);
         }
         // The overlay over the finished frame, after the night's lighting, in display values.
         if self.overlay.is_set() {

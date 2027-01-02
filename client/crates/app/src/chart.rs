@@ -16,8 +16,8 @@ pub const CHUNK: i32 = 32;
 /// The display values of one chunk, 32x32 RGBA8, row by row from the north-west.
 pub type Pixels = Box<[u8; 4096]>;
 
-/// Picture slots the chart texture holds (the render pass's `CHART_SLOTS`).
-const SLOTS: usize = 4096;
+/// Picture slots the chart texture holds.
+const SLOTS: usize = unleashed_render::CHART_SLOTS as usize;
 
 /// Bytes of one chunk's packed picture: RGB565, 32x32 pixels, low byte first.
 const PACKED_LEN: usize = 2048;
