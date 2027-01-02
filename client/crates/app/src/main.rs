@@ -40,6 +40,7 @@ mod lighting;
 mod logistics;
 mod machine;
 mod machines;
+mod map_marks;
 mod map_view;
 mod map_window;
 mod minimap;
@@ -575,6 +576,8 @@ struct App {
     minimap: minimap::Minimap,
     /// The map's window as it was last drawn (see `map_window`).
     map_window: map_window::MapWindow,
+    /// The map's marks (train stops and tags) as they were last drawn (see `map_marks`).
+    marks: map_marks::Marks,
     /// The places the map has been at while it is open, from its opening (None while it is closed).
     map_history: Option<map_window::History>,
     /// The layers the map's switches have on. They are kept while the client runs, and are not the game's settings.
@@ -876,6 +879,7 @@ impl App {
             minimap_notch: 0,
             minimap: minimap::Minimap::default(),
             map_window: map_window::MapWindow::default(),
+            marks: map_marks::Marks::default(),
             map_history: None,
             map_layers: HashSet::from([map_window::Layer::Stops, map_window::Layer::Players, map_window::Layer::Tags]),
             tooltip: tooltip::Tooltip::default(),
@@ -3867,6 +3871,27 @@ impl App {
                 _ => None,
             };
             if let Some(ui) = self.ui.as_mut() {
+                // The map's marks over the chart: the tags of the surface the chart is of, and the held chunks' stops.
+                // The stops are drawn always; their names and the tags with their switches.
+                let surface = game.charts.surface();
+                let tags =
+                    game.tags.as_ref().filter(|t| Some(t.surface) == surface).map_or(&[][..], |t| t.list.as_slice());
+                let stops = game
+                    .charts
+                    .held()
+                    .flat_map(|(_, entry)| entry.stops.iter().map(|(x, y, name)| (*x, *y, name.as_str())))
+                    .collect();
+                let marks_view = chart.then(|| map_marks::View {
+                    centre: self.camera.centre,
+                    zoom: self.camera.zoom(),
+                    window: (w, h),
+                    scale: window.scale_factor(),
+                    tags,
+                    stops,
+                    show_tags: self.map_layers.contains(&map_window::Layer::Tags),
+                    show_names: self.map_layers.contains(&map_window::Layer::Stops),
+                });
+                ui_changed |= self.marks.update(ui, renderer, game.gui_db(), marks_view.as_ref());
                 // The map's window: its view as the cursor and the layers are now. Its quads come first of all.
                 let layout = map_window::Layout::new((w, h), window.scale_factor(), self.camera.shows_chart());
                 let pointer = self.cursor_inside.then_some((self.cursor.x, self.cursor.y));
@@ -3884,7 +3909,8 @@ impl App {
                 ui_changed |= self.minimap.update(ui, game.gui_db(), shown, white);
                 // The blueprint window's preview: its panel lies over the quads of the windows under it, so the
                 // picker, tooltip and held item lie over the preview.
-                let under = self.map_window.quads().len()
+                let under = self.marks.quads().len()
+                    + self.map_window.quads().len()
                     + self.area_border.quads().len()
                     + self.minimap.quads().len()
                     + self.inventory.quads().len()
@@ -3906,7 +3932,8 @@ impl App {
                 renderer.set_panel(panel, sprites);
                 if ui_changed {
                     let quads = [
-                        // The map's window is first: its frame covers what sticks out of it (the chart's marks).
+                        // The marks are first, over the chart: the map's window's frame covers what sticks out of it.
+                        self.marks.quads(),
                         self.map_window.quads(),
                         self.area_border.quads(),
                         // The minimap's frame lies under the windows, as the area border does.
@@ -4014,7 +4041,13 @@ impl App {
         renderer.set_lighting(lighting);
         // The minimap's panel lies after the quads before it: the area border's and its own frame's.
         let mini = mini_panel.map(|panel| {
-            (self.map_window.quads().len() + self.area_border.quads().len() + self.minimap.quads().len(), panel)
+            (
+                self.marks.quads().len()
+                    + self.map_window.quads().len()
+                    + self.area_border.quads().len()
+                    + self.minimap.quads().len(),
+                panel,
+            )
         });
         renderer.set_charts(chart_panel, mini);
         // The death screen: while the character is dead, the picture over the frame (not in --spectate).

@@ -109,8 +109,6 @@ impl Charts {
     }
 
     /// The surface the held charts are of, None when there are none held.
-    // Read by the map's marks, which come in a later step.
-    #[allow(dead_code)]
     pub fn surface(&self) -> Option<u32> {
         self.surface
     }

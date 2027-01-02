@@ -317,6 +317,9 @@ pub struct GuiDb {
     /// The radius of the character's dot on the map, in tiles: `utility-constants` `default.chart`'s
     /// `chart_player_circle_size`, when the dump gives it.
     pub chart_player_radius: Option<f64>,
+    /// The width of a tag's icon on the map, in tiles: `utility-constants` `chart.custom_tag_scale`, when the dump gives
+    /// it.
+    pub chart_tag_tiles: Option<f64>,
     /// Each `reactor`'s and heat-driven `boiler`'s temperature range, by entity name.
     pub heat: HashMap<String, HeatRange>,
     /// The lists of the planner windows (see [`PlannerDb`]).
@@ -1323,6 +1326,8 @@ impl GuiDb {
             .and_then(|c| c.get("chart"))
             .and_then(|c| c.get("chart_player_circle_size"))
             .and_then(Value::as_f64);
+        db.chart_tag_tiles =
+            constants.and_then(|c| c.get("chart")).and_then(|c| c.get("custom_tag_scale")).and_then(Value::as_f64);
         for (kind, protos) in dump.as_object().into_iter().flatten() {
             if !kind.ends_with("-equipment") {
                 continue;
@@ -1890,6 +1895,14 @@ mod tests {
         assert_eq!(GuiDb::from_dump(&dump).chart_player_radius, Some(5.0));
         let none = json!({"utility-constants": {"default": {}}});
         assert_eq!(GuiDb::from_dump(&none).chart_player_radius, None);
+    }
+
+    #[test]
+    fn chart_tag_tiles_is_read_from_the_utility_constants() {
+        let dump = json!({"utility-constants": {"default": {"chart": {"custom_tag_scale": 18}}}});
+        assert_eq!(GuiDb::from_dump(&dump).chart_tag_tiles, Some(18.0));
+        let none = json!({"utility-constants": {"default": {"chart": {}}}});
+        assert_eq!(GuiDb::from_dump(&none).chart_tag_tiles, None, "the caller's 18 is the fallback");
     }
 
     #[test]
