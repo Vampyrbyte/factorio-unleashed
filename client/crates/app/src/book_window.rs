@@ -14,8 +14,8 @@ use winit::keyboard::ModifiersState;
 
 use crate::blueprint_window::{
     CONFIRM_HEIGHT, CONFIRM_WIDTH, CONTROL_COLOUR, ITEM_ICON, Place, Run, big_icon_rects, centred, confirm_place_width,
-    confirm_rects, description_lines, draw_question, fit_name, icon_in, inside, mini_button, name_font, slot_strip,
-    text_in, to_screen, to_window, word_colour,
+    confirm_rects, description_lines, draw_question, fit_name, icon_in, inside, mini_button, name_font, text_in,
+    to_screen, to_window, word_colour,
 };
 use crate::hand::{HandStack, Slot};
 use crate::inventory::{self, SlotDraw, TITLE_COLOUR};
@@ -27,7 +27,7 @@ use crate::planner_window::{
 };
 use crate::text_field::{Allowed, Count, TextField};
 use crate::tooltip::Subject;
-use crate::ui::{Align, BLACK, SLOT_INSET, Ui, WHITE};
+use crate::ui::{Align, BLACK, Ui, WHITE};
 
 /// The window's width in the list and grid views, and in the slots view.
 const WIDTH: f64 = 984.0;
@@ -60,8 +60,11 @@ const VIEW_MIDDLE: f64 = 189.0;
 const VIEWS: [(View, f64); 3] = [(View::List, 83.0), (View::Grid, 50.0), (View::Slots, 18.0)];
 /// The picture on a button.
 const PICTURE: f64 = 20.0;
-/// The book's picture: about 58 square (x 463 to 519, y 86 to 146 as measured), its middle at (491, 116).
-const PICTURE_BOX: [f64; 4] = [462.0, 87.0, 58.0, 58.0];
+/// The book's picture beside the path: 64 square at (460, 83).
+const PICTURE_BOX: [f64; 4] = [460.0, 83.0, 64.0, 64.0];
+/// A book's icons are 0.64 of a blueprint's, about the middle of their box, with their middle at 29.5 (of 64 units).
+const BOOK_ICON_SCALE: f64 = 0.64;
+const BOOK_ICON_MIDDLE_Y: f64 = 29.5;
 /// The lines beside the picture: their words from x 548, the first's middle at y 94, 26 further each, 20 further in each.
 const LINE_X: f64 = 548.0;
 const LINE_MIDDLE: f64 = 94.0;
@@ -97,8 +100,13 @@ const SCREEN_RESERVE: f64 = 153.0;
 /// The green frame round the active page: 4 wide.
 const ACTIVE_WIDTH: f64 = 4.0;
 const ACTIVE_GREEN: [f32; 4] = [0.45, 0.9, 0.3, 1.0];
-/// The thin line between two rows of the list.
-const SEPARATOR: [f32; 4] = [0.0, 0.0, 0.0, 0.5];
+/// The two lines under a row of the list: 1 high, at 83 under the row's top, in a dark grey and then a light one.
+const LIST_LINE: f64 = 83.0;
+const LIST_LINE_DARK: [f32; 4] = [21.0 / 255.0, 21.0 / 255.0, 21.0 / 255.0, 1.0];
+const LIST_LINE_LIGHT: [f32; 4] = [88.0 / 255.0, 88.0 / 255.0, 88.0 / 255.0, 1.0];
+/// The flat dark fill behind a shelf's tabs: from y 75 to the band's bottom (124).
+const SHELF_FILL_TOP: f64 = 75.0;
+const SHELF_FILL: [f32; 4] = [24.0 / 255.0, 24.0 / 255.0, 24.0 / 255.0, 1.0];
 /// The hand's picture in a place, 32 square as the inventory's slots draw it.
 const HAND_PICTURE: f64 = 32.0;
 /// The height of a line's name as a press takes it (its text's height).
@@ -530,9 +538,19 @@ impl Open {
         self.info.size + 1
     }
 
-    /// The lines beside the picture: the character's, the books down to this one, and this one (with its pencil).
+    /// The books above this one that have a line of their own: the books down to it in a book of the character, and those
+    /// below the shelf in a library's book (the shelf has its own line, and `names` holds no entry for it).
+    fn above(&self) -> usize {
+        match self.kind() {
+            Kind::Library => self.path.len().saturating_sub(1),
+            _ => self.path.len(),
+        }
+    }
+
+    /// The lines beside the picture: the character's (or the shelf's), the books above this one, and this one (with its
+    /// pencil).
     fn lines(&self) -> usize {
-        self.path.len() + 2
+        self.above() + 2
     }
 
     /// What the window shows (see [`Kind`]): a shelf is a library's slot with no path, a library book one with a path.
@@ -590,7 +608,7 @@ impl Open {
     /// The last line's name as it is drawn: the book's name, or the words for an unnamed book.
     fn last_name(&self, words: &Words) -> String {
         if self.info.name.is_empty() {
-            words.ui("gui-blueprint-book", "unnamed-blueprint-book").to_string()
+            words.ui("gui-blueprint-library", "blueprint-book").to_string()
         } else {
             self.info.name.clone()
         }
@@ -601,11 +619,26 @@ impl Open {
         BookRef { slot: self.slot, path: self.path.clone(), names: self.names.clone() }
     }
 
-    /// The names of the books above a page of this book, which is this book's own name after the ones above.
+    /// The names of the books above a page of this book, which is this book's own name after the ones above. A shelf is
+    /// no book of the names: a book of the shelf has none above it.
     pub fn child_names(&self) -> Vec<String> {
         let mut names = self.names.clone();
-        names.push(self.info.name.clone());
+        if !self.root() {
+            names.push(self.info.name.clone());
+        }
         names
+    }
+
+    /// The lines beside the picture as they are drawn, each with whether it is the last (the bold one): `first` (the
+    /// character's or the shelf's word), the names of the books above (`unnamed` for an empty name), and `last`.
+    fn line_texts(&self, first: String, unnamed: &str, last: String) -> Vec<(String, bool)> {
+        let mut lines = vec![(first, false)];
+        lines.extend((0..self.above()).map(|i| {
+            let name = self.names.get(i).map_or("", String::as_str);
+            (if name.is_empty() { unnamed.to_string() } else { name.to_string() }, false)
+        }));
+        lines.push((last, true));
+        lines
     }
 
     /// Measures the last line's name (in the bold font) into `name_w`, and the delete question's width into `question_w`
@@ -1220,6 +1253,50 @@ fn right_panel(frame: &Frame) -> [f64; 4] {
     [RIGHT_X, PANEL_TOP, width - RIGHT_X - RIGHT_MARGIN, bottom - PANEL_TOP]
 }
 
+/// The framed panels of the window's right side (window pixels), for a window of `kind`, `width` and `height`: a book's
+/// upper panel (see [`right_panel`]) and its lower one, from the hint's band down to the bottom less 12; a shelf's one
+/// panel, from the top of the band down to the same bottom.
+fn right_frames(kind: Kind, width: f64, height: f64) -> Vec<[f64; 4]> {
+    let panel_width = width - RIGHT_X - RIGHT_MARGIN;
+    let bottom = height - PANEL_BOTTOM;
+    if kind == Kind::Shelf {
+        vec![[RIGHT_X, PANEL_TOP, panel_width, bottom - PANEL_TOP]]
+    } else {
+        let upper = [RIGHT_X, PANEL_TOP, panel_width, PANEL_END - PANEL_TOP];
+        vec![upper, [RIGHT_X, BAND_TOP, panel_width, bottom - BAND_TOP]]
+    }
+}
+
+/// The box a page's picture and its icons are in, in its square (window pixels): 64 in the middle of the list's and the
+/// grid's square of 76, 32 in the middle of the slots' 40.
+fn page_box(square: [f64; 4], view: View) -> [f64; 4] {
+    let side = if view == View::Slots { 32.0 } else { 64.0 };
+    let inset = (square[2] - side) / 2.0;
+    [square[0] + inset, square[1] + inset, side, side]
+}
+
+/// A book's icon in its picture: the icon's rectangle `rect` in the `picture` box (window pixels) scaled by
+/// [`BOOK_ICON_SCALE`] about the box's middle, with its middle at [`BOOK_ICON_MIDDLE_Y`]. The box is 64 units whatever its
+/// size (see [`ITEM_ICON`]).
+fn book_icon(rect: [f64; 4], picture: [f64; 4]) -> [f64; 4] {
+    let unit = picture[2] / ITEM_ICON[2];
+    let x = (rect[0] - picture[0]) / unit;
+    let y = (rect[1] - picture[1]) / unit;
+    let x = 32.0 + (x - 32.0) * BOOK_ICON_SCALE;
+    let y = BOOK_ICON_MIDDLE_Y + (y - 32.0) * BOOK_ICON_SCALE;
+    let (w, h) = (rect[2] / unit * BOOK_ICON_SCALE, rect[3] / unit * BOOK_ICON_SCALE);
+    [picture[0] + x * unit, picture[1] + y * unit, w * unit, h * unit]
+}
+
+/// The two lines under a row of the list (window pixels): from 461 to the panel's right edge less 12, at [`LIST_LINE`]
+/// under the row's top, the dark one and the light one under it. A window of `width` has them.
+fn list_lines(square: [f64; 4], width: f64) -> [([f64; 4], [f32; 4]); 2] {
+    let x = LIST_X;
+    let w = width - RIGHT_MARGIN - RIGHT_MARGIN - LIST_X;
+    let y = square[1] + LIST_LINE;
+    [([x, y, w, 1.0], LIST_LINE_DARK), ([x, y + 1.0, w, 1.0], LIST_LINE_LIGHT)]
+}
+
 /// The hint's band, the header band's look, over the right panel's width.
 fn hint_band(frame: &Frame) -> [f64; 4] {
     let width = width_of(frame.view);
@@ -1383,7 +1460,7 @@ fn header_look(hit: Hit) -> (&'static str, &'static str, bool) {
     match hit {
         Hit::Copy => ("tool_button", "copy", false),
         Hit::Upgrade => ("tool_button_green", "upgrade_blueprint", true),
-        Hit::Export => ("tool_button", "export", false),
+        Hit::Export => ("tool_button", "export_slot", false),
         _ => ("tool_button_red", "trash", false),
     }
 }
@@ -1407,6 +1484,8 @@ struct Paint<'a, 'b> {
     out: &'b mut Vec<UiQuad>,
     glow: Option<(&'a Look, [f64; 4])>,
     hit: Option<Hit>,
+    /// Whether an item (by name) is a book, from its prototype's type: a page that is one has smaller icons.
+    books: &'b dyn Fn(&str) -> bool,
 }
 
 impl<'a> Paint<'a, '_> {
@@ -1456,11 +1535,9 @@ impl<'a> Paint<'a, '_> {
         let kind = frame.kind;
         let width = width_of(frame.view);
         let window = self.screen([0.0, 0.0, width, frame.height]);
-        let left = self.screen(left_panel(frame));
-        let right = self.screen(right_panel(frame));
-        // A shelf's right side is the dark band, drawn below; the other windows frame both panels.
-        let panels: &[[f64; 4]] = if kind == Kind::Shelf { &[left] } else { &[left, right] };
-        inventory::frame(self.ui, self.out, gui, window, panels, s);
+        let mut panels = vec![self.screen(left_panel(frame))];
+        panels.extend(right_frames(kind, width, frame.height).into_iter().map(|rect| self.screen(rect)));
+        inventory::frame(self.ui, self.out, gui, window, &panels, s);
         let title_key = if kind == Kind::Book { "blueprint-book" } else { "title" };
         let title = self.words.ui("gui-blueprint-library", title_key).to_string();
         if let Some(font) = gui.fonts.get("heading-1") {
@@ -1471,18 +1548,21 @@ impl<'a> Paint<'a, '_> {
         inventory::close_button(self.ui, self.out, gui, &mut self.glow, close, self.hit == Some(Hit::Close), s);
         if let Some(frame_style) = gui.frames.get("subheader_frame") {
             self.plain(&frame_style.look, [LEFT_X, PANEL_TOP, LEFT_WIDTH, HEADER]);
-            if kind != Kind::Shelf {
-                self.plain(&frame_style.look, [RIGHT_X, PANEL_TOP, width - RIGHT_X - RIGHT_MARGIN, HEADER]);
-            }
+            self.plain(&frame_style.look, [RIGHT_X, PANEL_TOP, width - RIGHT_X - RIGHT_MARGIN, HEADER]);
         }
+        // The character's word is in the default font, as the shelf's slots are named.
         let character = self.words.ui("gui", "character").to_string();
-        self.heading([CHARACTER_X, CHARACTER_MIDDLE], &character);
+        if let Some(font) = gui.fonts.get("default") {
+            self.text(font, [CHARACTER_X, CHARACTER_MIDDLE], Align::Left, WHITE, &character);
+        }
         self.main_slots(open, main, stack);
         if kind == Kind::Shelf {
-            slot_strip(self.ui, self.out, gui, self.place, right_panel(frame));
+            self.shelf_fill(width);
             self.tabs(open);
         } else {
-            self.header(kind, width, &title);
+            // A book's header says "Blueprint book" whatever the book is called.
+            let header_title = self.words.ui("gui-blueprint-library", "blueprint-book").to_string();
+            self.header(kind, width, &header_title);
             self.picture(open, book);
         }
         if kind == Kind::Book {
@@ -1493,6 +1573,13 @@ impl<'a> Paint<'a, '_> {
         }
         self.views(open, frame);
         self.places(open, frame);
+    }
+
+    /// A shelf's flat dark fill behind its tabs, from y 75 to the band's bottom, in the right panel's width.
+    fn shelf_fill(&mut self, width: f64) {
+        let Some(white) = self.ui.white(self.renderer) else { return };
+        let rect = [RIGHT_X, SHELF_FILL_TOP, width - RIGHT_X - RIGHT_MARGIN, SHELF_BAND_BOTTOM - SHELF_FILL_TOP];
+        Ui::fill(self.out, self.screen(rect), white, SHELF_FILL);
     }
 
     /// A shelf's two tabs on its band: the shelf shown selected, the other hovered or plain.
@@ -1582,8 +1669,10 @@ impl<'a> Paint<'a, '_> {
             let at = self.screen(PICTURE_BOX);
             inventory::centred(self.ui, self.out, &inventory::fit(layer, PICTURE_BOX[2]), at, s, 1.0);
         }
+        // The picture is the book's own, so its icons are a book's (see `book_icon`).
         for (rect, icon) in big_icons_in(PICTURE_BOX, picture_icons(&open.info)) {
             if let Some(layers) = gui.signal_icons.get(&signal_key(&icon.kind, &icon.name)) {
+                let rect = book_icon(rect, PICTURE_BOX);
                 let at = self.screen(rect);
                 self.ui.icon(self.out, layers, [at[0], at[1]], s * rect[2] / ICON_UNITS, 1.0);
             }
@@ -1594,13 +1683,8 @@ impl<'a> Paint<'a, '_> {
         } else {
             self.words.ui("gui-blueprint-library", shelf_keys(open.slot).0).to_string()
         };
-        let unnamed = self.words.ui("gui-blueprint-book", "unnamed-blueprint-book").to_string();
-        let mut lines: Vec<(String, bool)> = vec![(first, false)];
-        lines.extend((0..open.path.len()).map(|i| {
-            let name = open.names.get(i).map_or("", String::as_str);
-            (if name.is_empty() { unnamed.clone() } else { name.to_string() }, false)
-        }));
-        lines.push((open.last_name(self.words), true));
+        let unnamed = self.words.ui("gui-blueprint-library", "blueprint-book").to_string();
+        let lines = open.line_texts(first, &unnamed, open.last_name(self.words));
         // The last line, this book's, is in the bold font; the others in the plain one.
         for (depth, (text, is_last)) in lines.iter().enumerate() {
             let font = if *is_last { gui.fonts.get("default-bold") } else { gui.fonts.get("default") };
@@ -1673,7 +1757,7 @@ impl<'a> Paint<'a, '_> {
         let per = per_row(frame.view) as u32;
         let first = frame.scroll as u32 * per + 1;
         let last = ((frame.scroll + frame.shown) as u32 * per).min(open.places());
-        let Some(style) = gui.buttons.get("slot_button") else { return };
+        let Some(style) = gui.buttons.get("inventory_slot") else { return };
         for n in first..=last {
             let Some(square) = open.square(frame, n) else { continue };
             let hovered = self.hit == Some(Hit::Place(n));
@@ -1691,7 +1775,7 @@ impl<'a> Paint<'a, '_> {
                     inventory::centred(self.ui, self.out, &inventory::fit(hand, HAND_PICTURE), at, self.place.1, 1.0);
                 }
             } else if let Some(page) = open.page(n) {
-                self.page_picture(page, square);
+                self.page_picture(page, square, frame.view);
                 if open.info.active == n {
                     self.active_frame(square);
                 }
@@ -1700,17 +1784,20 @@ impl<'a> Paint<'a, '_> {
         }
     }
 
-    /// A page's picture in its square: its item's picture filling it, and its icons over it.
-    fn page_picture(&mut self, page: &unleashed_protocol::BookPage, square: [f64; 4]) {
+    /// A page's picture in its box (see [`page_box`]): its item's picture filling it, and its icons over it, smaller
+    /// when the page is a book.
+    fn page_picture(&mut self, page: &unleashed_protocol::BookPage, square: [f64; 4], view: View) {
         let gui = self.gui;
         let s = self.place.1;
+        let picture = page_box(square, view);
         if let Some(layer) = gui.icons.get(&page.item).and_then(|l| l.first()) {
-            let at = self.screen(square);
-            let size = square[2] - 2.0 * SLOT_INSET;
-            inventory::centred(self.ui, self.out, &inventory::fit(layer, size), at, s, 1.0);
+            let at = self.screen(picture);
+            inventory::centred(self.ui, self.out, &inventory::fit(layer, picture[2]), at, s, 1.0);
         }
-        for (rect, icon) in big_icons_in(square, &page.icons) {
+        let book = (self.books)(&page.item);
+        for (rect, icon) in big_icons_in(picture, &page.icons) {
             if let Some(layers) = gui.signal_icons.get(&signal_key(&icon.kind, &icon.name)) {
+                let rect = if book { book_icon(rect, picture) } else { rect };
                 let at = self.screen(rect);
                 self.ui.icon(self.out, layers, [at[0], at[1]], s * rect[2] / ICON_UNITS, 1.0);
             }
@@ -1750,7 +1837,10 @@ impl<'a> Paint<'a, '_> {
                         }
                     }
                 }
-                self.separator(square, frame);
+                // The last place has no line under it.
+                if n < open.places() {
+                    self.separator(square, frame);
+                }
             }
             View::Grid => {
                 let Some(name) = open.page_name(n, self.words) else { return };
@@ -1763,16 +1853,12 @@ impl<'a> Paint<'a, '_> {
         }
     }
 
-    /// The thin line under a row of the list.
+    /// The two lines under a row of the list (see [`list_lines`]).
     fn separator(&mut self, square: [f64; 4], frame: &Frame) {
         let Some(white) = self.ui.white(self.renderer) else { return };
-        let width = width_of(frame.view) - RIGHT_MARGIN - LIST_NAME_X;
-        Ui::fill(
-            self.out,
-            to_screen(self.place, [LIST_NAME_X, square[1] + LIST_PITCH - 8.0, width, 1.0]),
-            white,
-            SEPARATOR,
-        );
+        for (rect, colour) in list_lines(square, width_of(frame.view)) {
+            Ui::fill(self.out, to_screen(self.place, rect), white, colour);
+        }
     }
 
     /// The book's dialog: its frame, title, close button, the name and description fields, the book's picture, the four
@@ -1878,8 +1964,8 @@ static NO_SLOT: Slot = None;
 
 /// Draws the book's window, and its dialog when it is open, and its question when it asks, into `out`. `book` is the book's
 /// item's picture (its layers), `main` the character's main inventory and `stack` the stack the hand has taken out of it.
-/// `keys` are the cycle keys the hint names. `screen` and `ui_scale` are the ones the window is placed by (see
-/// [`Open::window`]), and `hit` is what the mouse is over.
+/// `keys` are the cycle keys the hint names, and `books` tells whether an item is a book (by its prototype's type). `screen`
+/// and `ui_scale` are the ones the window is placed by (see [`Open::window`]), and `hit` is what the mouse is over.
 #[allow(clippy::too_many_arguments)]
 pub fn draw<'a>(
     ui: &mut Ui,
@@ -1891,6 +1977,7 @@ pub fn draw<'a>(
     main: &'a [Slot],
     stack: Option<HandStack>,
     keys: &CycleKeys,
+    books: &dyn Fn(&str) -> bool,
     screen: (u32, u32),
     ui_scale: f64,
     hit: Option<Hit>,
@@ -1907,6 +1994,7 @@ pub fn draw<'a>(
             out: &mut *out,
             glow: None,
             hit,
+            books,
         };
         paint.window(open, &frame, book, main, stack, keys);
         paint.glow
@@ -1915,7 +2003,7 @@ pub fn draw<'a>(
         let place = edit_place(screen, ui_scale);
         let picture = book.first();
         let mut paint =
-            Paint { ui: &mut *ui, renderer: &mut *renderer, gui, words, place, out: &mut *out, glow: None, hit };
+            Paint { ui: &mut *ui, renderer: &mut *renderer, gui, words, place, out: &mut *out, glow: None, hit, books };
         paint.dialog(edit, picture, hit);
         let glow = paint.glow;
         if let Some((look, at)) = glow {
@@ -2918,5 +3006,62 @@ mod tests {
     fn a_library_window_gives_no_command_of_its_own_and_has_its_tabs_in_the_shelf_only() {
         assert_eq!(command(&Outcome::Shelf(GAME_SHELF), 5, MY_SHELF, &[]), None);
         assert_eq!(command(&Outcome::Back, 5, MY_SHELF, &[1]), None);
+    }
+
+    /// Whether two rectangles are the same, to a millionth of a pixel.
+    fn same_rect(a: [f64; 4], b: [f64; 4]) -> bool {
+        a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-6)
+    }
+
+    #[test]
+    fn the_book_picture_and_the_page_boxes_are_measured() {
+        assert_eq!(PICTURE_BOX, [460.0, 83.0, 64.0, 64.0]);
+        assert_eq!(page_box([461.0, 222.0, 76.0, 76.0], View::List), [467.0, 228.0, 64.0, 64.0]);
+        assert_eq!(page_box([461.0, 222.0, 76.0, 76.0], View::Grid), [467.0, 228.0, 64.0, 64.0]);
+        assert_eq!(page_box([460.0, 220.0, 40.0, 40.0], View::Slots), [464.0, 224.0, 32.0, 32.0]);
+        // A book's icon over the whole box: 0.64 of it, its middle at 32 across and 29.5 down, in the box's units.
+        let whole = book_icon([460.0, 83.0, 64.0, 64.0], PICTURE_BOX);
+        assert!(same_rect(whole, [460.0 + 11.52, 83.0 + 9.02, 40.96, 40.96]), "{whole:?}");
+        // The same icon in a box of 32 is half as large and as far from the box's corner.
+        let half = book_icon([464.0, 224.0, 32.0, 32.0], [464.0, 224.0, 32.0, 32.0]);
+        assert!(same_rect(half, [464.0 + 5.76, 224.0 + 4.51, 20.48, 20.48]), "{half:?}");
+    }
+
+    #[test]
+    fn the_list_lines_and_the_panels_are_measured() {
+        let lines = list_lines([461.0, 222.0, 76.0, 76.0], WIDTH);
+        assert_eq!(lines[0], ([461.0, 305.0, 499.0, 1.0], LIST_LINE_DARK));
+        assert_eq!(lines[1], ([461.0, 306.0, 499.0, 1.0], LIST_LINE_LIGHT));
+        // A book's two panels: the upper one to 160, the lower one from the hint's band to 12 above the bottom.
+        assert_eq!(
+            right_frames(Kind::Book, WIDTH, 400.0),
+            vec![[447.0, 39.0, 525.0, 121.0], [447.0, 171.0, 525.0, 217.0]]
+        );
+        assert_eq!(right_frames(Kind::Library, WIDTH, 400.0).len(), 2);
+        // A shelf's one panel, from 39 to 12 above the bottom.
+        assert_eq!(right_frames(Kind::Shelf, WIDTH, 300.0), vec![[447.0, 39.0, 525.0, 249.0]]);
+    }
+
+    #[test]
+    fn the_lines_of_a_library_book_are_its_shelf_and_the_books_down_to_it() {
+        let texts = |open: &Open| open.line_texts("My blueprints".into(), "Blueprint book", "Inner".into());
+        // A book in the shelf has two lines, and a book in that book three.
+        let one = library_book(vec![1], Vec::new());
+        assert_eq!(texts(&one), vec![("My blueprints".into(), false), ("Inner".into(), true)]);
+        assert_eq!(one.lines(), 2);
+        assert_eq!(one.last_line(), (568.0, 120.0));
+        let two = library_book(vec![1, 2], vec!["Outer".into()]);
+        assert_eq!(texts(&two), vec![("My blueprints".into(), false), ("Outer".into(), false), ("Inner".into(), true)]);
+        assert_eq!(two.lines(), 3);
+        assert_eq!(two.last_line(), (588.0, 146.0));
+        // An unnamed book above is "Blueprint book" on its line.
+        let unnamed = library_book(vec![1, 2], vec![String::new()]);
+        assert_eq!(unnamed.line_texts("x".into(), "Blueprint book", "y".into())[1].0, "Blueprint book");
+        // The way back: a book in the shelf goes to the shelf, a book in that book to the book above.
+        assert_eq!(two.parent_ref(), Some(BookRef { slot: MY_SHELF, path: vec![1], names: Vec::new() }));
+        assert_eq!(one.parent_ref(), Some(BookRef { slot: MY_SHELF, path: Vec::new(), names: Vec::new() }));
+        // The shelf has no book above it, so the books in it name only themselves.
+        assert_eq!(shelf(MY_SHELF, 2, View::List, 80).child_names(), Vec::<String>::new());
+        assert_eq!(one.child_names(), vec!["Book".to_string()]);
     }
 }

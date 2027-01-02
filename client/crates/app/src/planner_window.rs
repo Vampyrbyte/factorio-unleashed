@@ -1432,7 +1432,7 @@ impl<'a> Paint<'a, '_> {
         }
         let buttons = [
             (COPY_X, "tool_button", "copy", Hit::Copy, false),
-            (EXPORT_X, "tool_button", "export", Hit::Export, false),
+            (EXPORT_X, "tool_button", "export_slot", Hit::Export, false),
             (DELETE_X, "tool_button_red", "trash", Hit::Delete, false),
         ];
         for (x, style_name, picture, hit, idle) in buttons {

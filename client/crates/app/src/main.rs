@@ -3163,6 +3163,7 @@ impl App {
                     }
                     .map_or(&[][..], Vec::as_slice);
                     let keys = book_window::CycleKeys::of(&self.keybinds, words);
+                    let books = |item: &str| game.planner_kind(&ItemId::normal(item)) == Some(PlannerKind::Book);
                     book_window::draw(
                         ui,
                         renderer,
@@ -3173,6 +3174,7 @@ impl App {
                         &game.world.main_slots,
                         game.hand.stack,
                         &keys,
+                        &books,
                         size,
                         scale,
                         hit,

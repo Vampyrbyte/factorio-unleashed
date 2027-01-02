@@ -1659,7 +1659,7 @@ fn header_look(button: Button) -> (&'static str, &'static str) {
         Button::Copy => ("tool_button", "copy"),
         Button::Upgrade => ("tool_button_green", "upgrade_blueprint"),
         Button::Parametrise => ("tool_button_green", "parametrise"),
-        Button::Export => ("tool_button", "export"),
+        Button::Export => ("tool_button", "export_slot"),
         Button::Delete => ("tool_button_red", "trash"),
     }
 }
