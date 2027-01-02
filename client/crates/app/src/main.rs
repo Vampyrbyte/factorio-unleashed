@@ -41,6 +41,7 @@ mod logistics;
 mod machine;
 mod machines;
 mod map_view;
+mod map_window;
 mod minimap;
 mod movers;
 mod offscreen;
@@ -68,6 +69,7 @@ mod underground_hand;
 mod undo_order;
 mod wires;
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -571,6 +573,12 @@ struct App {
     minimap_notch: i32,
     /// The minimap's frame as it was last drawn (see `minimap`).
     minimap: minimap::Minimap,
+    /// The map's window as it was last drawn (see `map_window`).
+    map_window: map_window::MapWindow,
+    /// The places the map has been at while it is open, from its opening (None while it is closed).
+    map_history: Option<map_window::History>,
+    /// The layers the map's switches have on. They are kept while the client runs, and are not the game's settings.
+    map_layers: HashSet<map_window::Layer>,
     /// The info box of what the mouse is over, drawn over everything.
     tooltip: tooltip::Tooltip,
     /// The thing last logged as hovered (`tip:` lines in the log), for a script's checks.
@@ -867,6 +875,9 @@ impl App {
             area_border: area_border::AreaBorder::default(),
             minimap_notch: 0,
             minimap: minimap::Minimap::default(),
+            map_window: map_window::MapWindow::default(),
+            map_history: None,
+            map_layers: HashSet::from([map_window::Layer::Stops, map_window::Layer::Players, map_window::Layer::Tags]),
             tooltip: tooltip::Tooltip::default(),
             tip_logged: None,
             script_shot: Vec::new(),
@@ -1055,7 +1066,78 @@ impl App {
         self.controls.use_hold.stop();
         self.controls.stop_building();
         self.sync_pan();
+        // The history starts at the place the map opens at, and goes with the map.
+        self.map_history = on.then(|| map_window::History::open(self.present_place()));
         log::info!("map: {}", if on { "open" } else { "closed" });
+    }
+
+    /// The place the map is at now: the camera's centre, at its target zoom (not the zoom on its way there).
+    fn present_place(&self) -> map_window::Place {
+        map_window::Place { centre: self.camera.centre, zoom: self.camera.zoom_target() }
+    }
+
+    /// Whether the map's window shows: the map is open while the character plays and lives (see `bar_shown`).
+    fn map_window_shown(&self) -> bool {
+        self.controls.map && self.bar_shown()
+    }
+
+    /// The window size the bars are laid out in: see `bar_window`, with the map's window as it is now.
+    fn bars_size(&self, size: (u32, u32), scale: f64) -> (u32, u32) {
+        bar_window(size, scale, self.map_window_shown())
+    }
+
+    /// The map's window's layout now, with its switches while the chart shows. None without a renderer or window.
+    fn map_window_layout(&self) -> Option<map_window::Layout> {
+        let renderer = self.renderer.as_ref()?;
+        let window = self.window.as_ref()?;
+        Some(map_window::Layout::new(renderer.size(), window.scale_factor(), self.camera.shows_chart()))
+    }
+
+    /// The map's window's hit at the last cursor point, while the window shows.
+    fn map_window_point(&self) -> Option<map_window::Hit> {
+        if !self.map_window_shown() {
+            return None;
+        }
+        self.map_window_layout()?.hit((self.cursor.x, self.cursor.y))
+    }
+
+    /// Puts the camera at a place of the map's history, its centre and zoom at once.
+    fn map_go(&mut self, place: map_window::Place) {
+        self.camera.jump_to(place.centre);
+        self.camera.jump_zoom(place.zoom);
+    }
+
+    /// A left click on the map's window. Reset goes to the character at the present zoom, as a new place. Back and
+    /// Forward go to the places of the history, and Back from the first one closes the map, as Close does. A switch
+    /// that is ready turns on or off. Any other press does nothing.
+    fn map_window_press(&mut self, hit: map_window::Hit) {
+        match hit {
+            map_window::Hit::Reset => {
+                let player = self.game.as_ref().and_then(|g| g.world.player).map(|(_, p)| DVec2::from(p));
+                let Some(player) = player else { return };
+                self.camera.jump_to(player);
+                let place = self.present_place();
+                if let Some(history) = self.map_history.as_mut() {
+                    history.push(place);
+                }
+            }
+            map_window::Hit::Back => match self.map_history.as_mut().and_then(|h| h.back()) {
+                Some(place) => self.map_go(place),
+                None => self.set_map(false),
+            },
+            map_window::Hit::Forward => {
+                if let Some(place) = self.map_history.as_mut().and_then(|h| h.forward()) {
+                    self.map_go(place);
+                }
+            }
+            map_window::Hit::Close => self.set_map(false),
+            map_window::Hit::Layer(layer) if layer.ready() => {
+                if !self.map_layers.remove(&layer) {
+                    self.map_layers.insert(layer);
+                }
+            }
+            map_window::Hit::Search | map_window::Hit::Layer(_) | map_window::Hit::Frame => {}
+        }
     }
 
     fn mods(&self) -> Mods {
@@ -1678,7 +1760,13 @@ impl App {
         let renderer = self.renderer.as_ref()?;
         let window = self.window.as_ref()?;
         let scale = window.scale_factor();
-        let bar = quickbar_layout(renderer.size(), scale, self.opts.quickbar_rows, self.shortcuts.len()).bar()[3];
+        let bar = quickbar_layout(
+            self.bars_size(renderer.size(), scale),
+            scale,
+            self.opts.quickbar_rows,
+            self.shortcuts.len(),
+        )
+        .bar()[3];
         let items = &self.picker_items[open.source.index()];
         let shape = picker::shape(open.source, items.pages());
         Some(picker::window(slot, renderer.size(), scale, bar, shape, self.picker_extra()))
@@ -2262,8 +2350,12 @@ impl App {
     /// player's mouse would be. The mouse stays there until a `mouse` step. Does nothing before the window exists.
     fn script_quickbar(&mut self, slot: u32) {
         let (Some(renderer), Some(window)) = (self.renderer.as_ref(), self.window.as_ref()) else { return };
-        let layout =
-            quickbar_layout(renderer.size(), window.scale_factor(), self.opts.quickbar_rows, self.shortcuts.len());
+        let layout = quickbar_layout(
+            self.bars_size(renderer.size(), window.scale_factor()),
+            window.scale_factor(),
+            self.opts.quickbar_rows,
+            self.shortcuts.len(),
+        );
         let [x, y, w, h] = layout.slot(0, slot - 1);
         self.script_mouse = None;
         self.cursor = DVec2::new(x + w / 2.0, y + h / 2.0);
@@ -2782,9 +2874,10 @@ impl App {
         let renderer = self.renderer.as_ref()?;
         let window = self.window.as_ref()?;
         let (size, scale) = (renderer.size(), window.scale_factor());
+        let bars = self.bars_size(size, scale);
         let rows = self.opts.quickbar_rows;
-        let bar = quickbar_layout(size, scale, rows, self.shortcuts.len()).bar();
-        shortcut_bar::Layout::new(bar, size, scale, rows, self.shortcuts.len())
+        let bar = quickbar_layout(bars, scale, rows, self.shortcuts.len()).bar();
+        shortcut_bar::Layout::new(bar, bars, scale, rows, self.shortcuts.len())
     }
 
     /// The shortcut bar's hit at the last cursor point, while the bar is shown.
@@ -2800,7 +2893,9 @@ impl App {
         }
         let renderer = self.renderer.as_ref()?;
         let window = self.window.as_ref()?;
-        Some(minimap::Layout::new(renderer.size(), window.scale_factor()))
+        let layout = minimap::Layout::new(renderer.size(), window.scale_factor());
+        // On the map's window the minimap moves into its hole: 12 left and 40 down.
+        Some(if self.map_window_shown() { layout.moved(-12.0, 40.0) } else { layout })
     }
 
     /// The minimap's layout now: shown in the world, and on the map while the chart isn't (see `minimap_base`).
@@ -3046,6 +3141,8 @@ impl App {
         // has moved, see below.
         let minimap_base = self.minimap_base();
         let minimap_covered = self.window_covers();
+        // The map's window, and the bars laid out in what it leaves of the window (read before the renderer is borrowed).
+        let map_shown = self.map_window_shown();
         let (Some(window), Some(renderer)) = (&self.window, self.renderer.as_mut()) else { return Ok(()) };
         // Wait for an image first, then gather the newest state: less latency than the other
         // way round (the wait is up to a frame).
@@ -3060,6 +3157,8 @@ impl App {
         self.last_tick = now;
 
         let (w, h) = renderer.size();
+        // The window the bars are laid out in (less the map's window's 12 pixels while it shows).
+        let bars = bar_window((w, h), window.scale_factor(), map_shown);
         let viewport = DVec2::new(w as f64, h as f64);
         let spot: Option<[f64; 2]> =
             self.cursor_inside.then(|| self.camera.screen_to_world(self.cursor, viewport).into());
@@ -3082,6 +3181,13 @@ impl App {
             self.camera.edge = DVec2::new(axis(self.cursor.x, viewport.x), axis(self.cursor.y, viewport.y));
         }
         self.camera.update(dt, viewport);
+        // The history's present place follows the camera, at its target zoom, while the map is open.
+        if self.controls.map {
+            let place = map_window::Place { centre: self.camera.centre, zoom: self.camera.zoom_target() };
+            if let Some(history) = self.map_history.as_mut() {
+                history.moved(place);
+            }
+        }
         // The map's chart shows at the map's zoom and below it. Then the scene is drawn round the character, at the
         // map's zoom, so that far zooms don't stream the world; the chart covers it.
         let chart = self.camera.shows_chart();
@@ -3114,6 +3220,7 @@ impl App {
                 }
                 self.controls.map = false;
                 self.camera.set_map(false);
+                self.map_history = None;
                 self.camera.keys = PanKeys::default();
                 self.camera.jump_to(p);
             }
@@ -3136,7 +3243,7 @@ impl App {
                 ui.update(renderer);
                 ui.flush();
                 let view = quickbar::View {
-                    window: renderer.size(),
+                    window: bars,
                     scale: window.scale_factor(),
                     rows: self.opts.quickbar_rows,
                     side: shortcut_bar::width(self.shortcuts.len(), self.opts.quickbar_rows),
@@ -3149,14 +3256,8 @@ impl App {
                 let show = !self.opts.spectate && dead.is_none() && game.playing;
                 let mut changed = self.bar.update(ui, renderer, game.gui_db(), show, &view);
                 let shortcut_layout = shortcut_bar::Layout::new(
-                    quickbar_layout(
-                        renderer.size(),
-                        window.scale_factor(),
-                        self.opts.quickbar_rows,
-                        self.shortcuts.len(),
-                    )
-                    .bar(),
-                    renderer.size(),
+                    quickbar_layout(bars, window.scale_factor(), self.opts.quickbar_rows, self.shortcuts.len()).bar(),
+                    bars,
                     window.scale_factor(),
                     self.opts.quickbar_rows,
                     self.shortcuts.len(),
@@ -3169,15 +3270,10 @@ impl App {
                 };
                 changed |= self.shortcut_bar.update(ui, game.gui_db(), show, &shortcut_view);
                 let queue_layout = craft_queue::Layout::new(
-                    renderer.size(),
+                    bars,
                     window.scale_factor(),
-                    quickbar_layout(
-                        renderer.size(),
-                        window.scale_factor(),
-                        self.opts.quickbar_rows,
-                        self.shortcuts.len(),
-                    )
-                    .bar()[0],
+                    quickbar_layout(bars, window.scale_factor(), self.opts.quickbar_rows, self.shortcuts.len()).bar()
+                        [0],
                     game.world.craft_queue.len(),
                 );
                 changed |= self.craft_queue.update(
@@ -3194,7 +3290,7 @@ impl App {
                     window: renderer.size(),
                     scale: window.scale_factor(),
                     bar_height: quickbar_layout(
-                        renderer.size(),
+                        bars,
                         window.scale_factor(),
                         self.opts.quickbar_rows,
                         self.shortcuts.len(),
@@ -3253,7 +3349,7 @@ impl App {
                     window: renderer.size(),
                     scale: window.scale_factor(),
                     bar_height: quickbar_layout(
-                        renderer.size(),
+                        bars,
                         window.scale_factor(),
                         self.opts.quickbar_rows,
                         self.shortcuts.len(),
@@ -3298,7 +3394,7 @@ impl App {
                         window: renderer.size(),
                         scale: window.scale_factor(),
                         bar_height: quickbar_layout(
-                            renderer.size(),
+                            bars,
                             window.scale_factor(),
                             self.opts.quickbar_rows,
                             self.shortcuts.len(),
@@ -3331,7 +3427,7 @@ impl App {
                     window: renderer.size(),
                     scale: window.scale_factor(),
                     bar_height: quickbar_layout(
-                        renderer.size(),
+                        bars,
                         window.scale_factor(),
                         self.opts.quickbar_rows,
                         self.shortcuts.len(),
@@ -3349,7 +3445,7 @@ impl App {
                         size: renderer.size(),
                         scale: window.scale_factor(),
                         bar_height: quickbar_layout(
-                            renderer.size(),
+                            bars,
                             window.scale_factor(),
                             self.opts.quickbar_rows,
                             self.shortcuts.len(),
@@ -3406,7 +3502,7 @@ impl App {
                         size: renderer.size(),
                         scale: window.scale_factor(),
                         bar_height: quickbar_layout(
-                            renderer.size(),
+                            bars,
                             window.scale_factor(),
                             self.opts.quickbar_rows,
                             self.shortcuts.len(),
@@ -3605,6 +3701,7 @@ impl App {
                 }
                 self.controls.map = false;
                 self.camera.set_map(false);
+                self.map_history = None;
                 self.inventory.set_open(false);
                 // The chest window goes, and a press waiting for its screen is dropped: `close` is sent for either.
                 let was_open = self.chest_session.open_unit().is_some();
@@ -3770,13 +3867,25 @@ impl App {
                 _ => None,
             };
             if let Some(ui) = self.ui.as_mut() {
+                // The map's window: its view as the cursor and the layers are now. Its quads come first of all.
+                let layout = map_window::Layout::new((w, h), window.scale_factor(), self.camera.shows_chart());
+                let pointer = self.cursor_inside.then_some((self.cursor.x, self.cursor.y));
+                let map_view = map_shown.then(|| map_window::View {
+                    layout,
+                    hit: pointer.and_then(|p| layout.hit(p)),
+                    on: map_window::Layer::ALL.into_iter().filter(|l| self.map_layers.contains(l)).collect(),
+                    can_forward: self.map_history.as_ref().is_some_and(|h| h.can_forward()),
+                });
+                let map_title = game.words().map_or("", |words| words.ui("", "remote-view"));
+                ui_changed |= self.map_window.update(ui, renderer, game.gui_db(), map_title, map_view);
                 ui_changed |= self.area_border.update(ui, renderer, border, window.scale_factor());
                 let white = ui.white(renderer);
                 let shown = minimap.map(|layout| (layout, minimap_hover));
                 ui_changed |= self.minimap.update(ui, game.gui_db(), shown, white);
                 // The blueprint window's preview: its panel lies over the quads of the windows under it, so the
                 // picker, tooltip and held item lie over the preview.
-                let under = self.area_border.quads().len()
+                let under = self.map_window.quads().len()
+                    + self.area_border.quads().len()
                     + self.minimap.quads().len()
                     + self.inventory.quads().len()
                     + self.chest.quads().len()
@@ -3797,6 +3906,8 @@ impl App {
                 renderer.set_panel(panel, sprites);
                 if ui_changed {
                     let quads = [
+                        // The map's window is first: its frame covers what sticks out of it (the chart's marks).
+                        self.map_window.quads(),
                         self.area_border.quads(),
                         // The minimap's frame lies under the windows, as the area border does.
                         self.minimap.quads(),
@@ -3902,7 +4013,9 @@ impl App {
         }
         renderer.set_lighting(lighting);
         // The minimap's panel lies after the quads before it: the area border's and its own frame's.
-        let mini = mini_panel.map(|panel| (self.area_border.quads().len() + self.minimap.quads().len(), panel));
+        let mini = mini_panel.map(|panel| {
+            (self.map_window.quads().len() + self.area_border.quads().len() + self.minimap.quads().len(), panel)
+        });
         renderer.set_charts(chart_panel, mini);
         // The death screen: while the character is dead, the picture over the frame (not in --spectate).
         if shown && !self.opts.spectate {
@@ -3975,6 +4088,8 @@ enum GateHit {
     Shortcut(shortcut_bar::Hit),
     /// The minimap's frame, when no window covers it.
     Minimap,
+    /// The map's window: its frame, title bar, buttons and switches (not the hole).
+    Window(map_window::Hit),
 }
 
 /// What an input does in the equipment window, decided before anything changes (see `App::equipment_work`).
@@ -4017,6 +4132,12 @@ fn equipment_lines(game: &Game, grid: &Grid) -> Vec<equipment::Line> {
     let joule = words.ui("", "si-unit-symbol-joule");
     let watt = words.ui("", "si-unit-symbol-watt");
     equipment::info_lines(grid, equipment::has_movement(grid, &gui.equipment), &text, joule, watt)
+}
+
+/// The window size the bars are laid out in: the window's own, or while the map's window shows, its height less 12
+/// interface pixels, since the map's hole stands 12 above the window's bottom and the bars stand on its lower edge.
+fn bar_window(size: (u32, u32), scale: f64, map: bool) -> (u32, u32) {
+    if map { (size.0, size.1.saturating_sub((12.0 * scale).round() as u32)) } else { size }
 }
 
 /// The quickbar's layout in a window of `window` pixels at `scale`, with `rows` rows, beside a shortcut bar of
@@ -4204,9 +4325,13 @@ impl App {
         let game = self.game.as_ref()?;
         let renderer = self.renderer.as_ref()?;
         let window = self.window.as_ref()?;
-        let bar =
-            quickbar_layout(renderer.size(), window.scale_factor(), self.opts.quickbar_rows, self.shortcuts.len())
-                .bar();
+        let bar = quickbar_layout(
+            self.bars_size(renderer.size(), window.scale_factor()),
+            window.scale_factor(),
+            self.opts.quickbar_rows,
+            self.shortcuts.len(),
+        )
+        .bar();
         Some(inventory::Layout::new(
             renderer.size(),
             window.scale_factor(),
@@ -4230,9 +4355,13 @@ impl App {
         let renderer = self.renderer.as_ref()?;
         let window = self.window.as_ref()?;
         let screen = self.chest_screen()?;
-        let bar =
-            quickbar_layout(renderer.size(), window.scale_factor(), self.opts.quickbar_rows, self.shortcuts.len())
-                .bar();
+        let bar = quickbar_layout(
+            self.bars_size(renderer.size(), window.scale_factor()),
+            window.scale_factor(),
+            self.opts.quickbar_rows,
+            self.shortcuts.len(),
+        )
+        .bar();
         let machine = machine_rows(game, screen, 0.0, &self.setting_widths);
         Some(chest::Geometry::with_logistics(
             renderer.size(),
@@ -4339,6 +4468,20 @@ impl App {
         // The shortcut bar stands clear of the windows below, and its buttons work while one is open.
         if let Some(shortcut_bar::Hit::Button(n)) = self.shortcut_point() {
             return self.shortcut_target(n, game);
+        }
+        // The map's window: a button or a switch has its name (the search has its key). Its frame has no box, and
+        // nothing behind the window does either.
+        if let Some(hit) = self.map_window_point() {
+            if hit == map_window::Hit::Frame {
+                return None;
+            }
+            let anchor = self.map_window_layout()?.button(hit)?;
+            let words = game.words()?;
+            let key = match self.keybinds.bindings(Control::FocusSearch).first() {
+                Some(b) if hit == map_window::Hit::Search => Some(keybinds::describe_for(b, words)),
+                _ => None,
+            };
+            return Some(tooltip::Target { subject: tooltip::Subject::MapWindow { hit, key }, anchor, shift: 0.0 });
         }
         // The minimap's box: its name with the map key, and the line on Shift and the wheel.
         if self.minimap_point() {
@@ -4530,7 +4673,12 @@ impl App {
         let quickbar::Hit::Slot { row, col } = self.bar_point()? else { return None };
         let index = quickbar::slot_index(&game.world.quickbar_pages, row, col);
         let item = game.world.quickbar.get(index).and_then(Option::as_ref)?;
-        let bar = quickbar_layout(renderer.size(), scale, self.opts.quickbar_rows, self.shortcuts.len());
+        let bar = quickbar_layout(
+            self.bars_size(renderer.size(), scale),
+            scale,
+            self.opts.quickbar_rows,
+            self.shortcuts.len(),
+        );
         Some(tooltip::Target { subject: tooltip::Subject::Item(item.clone()), anchor: bar.slot(row, col), shift: 0.0 })
     }
 
@@ -4835,7 +4983,13 @@ impl App {
         let window = self.window.as_ref()?;
         let renderer = self.renderer.as_ref()?;
         let scale = window.scale_factor();
-        let bar = quickbar_layout(renderer.size(), scale, self.opts.quickbar_rows, self.shortcuts.len()).bar()[3];
+        let bar = quickbar_layout(
+            self.bars_size(renderer.size(), scale),
+            scale,
+            self.opts.quickbar_rows,
+            self.shortcuts.len(),
+        )
+        .bar()[3];
         let shape = picker::shape(picker::Source::Items, self.picker_items[0].pages());
         Some(request::Geometry::new(slot, renderer.size(), scale, bar, shape, open.bar.is_some()))
     }
@@ -6960,7 +7114,13 @@ impl App {
         let renderer = self.renderer.as_ref()?;
         let window = self.window.as_ref()?;
         let scale = window.scale_factor();
-        let bar = quickbar_layout(renderer.size(), scale, self.opts.quickbar_rows, self.shortcuts.len()).bar();
+        let bar = quickbar_layout(
+            self.bars_size(renderer.size(), scale),
+            scale,
+            self.opts.quickbar_rows,
+            self.shortcuts.len(),
+        )
+        .bar();
         let shape = crafting::Shape::full(self.chooser_pages.pages().len());
         Some((chooser::window(renderer.size(), scale, bar[3], shape), scale))
     }
@@ -7133,7 +7293,13 @@ impl App {
         let renderer = self.renderer.as_ref()?;
         let window = self.window.as_ref()?;
         let scale = window.scale_factor();
-        let bar = quickbar_layout(renderer.size(), scale, self.opts.quickbar_rows, self.shortcuts.len()).bar();
+        let bar = quickbar_layout(
+            self.bars_size(renderer.size(), scale),
+            scale,
+            self.opts.quickbar_rows,
+            self.shortcuts.len(),
+        )
+        .bar();
         let lines = equipment_lines(game, grid);
         Some(equipment::Geometry::new(
             renderer.size(),
@@ -7828,7 +7994,10 @@ impl App {
         if self.minimap_point() {
             return Some(GateHit::Minimap);
         }
-        self.bar_point().map(GateHit::Bar)
+        if let Some(hit) = self.bar_point() {
+            return Some(GateHit::Bar(hit));
+        }
+        self.map_window_point().map(GateHit::Window)
     }
 
     /// The quickbar's hit at the last cursor point, while the bar is shown: the character plays and lives (not in
@@ -7839,8 +8008,12 @@ impl App {
         }
         let renderer = self.renderer.as_ref()?;
         let window = self.window.as_ref()?;
-        let layout =
-            quickbar_layout(renderer.size(), window.scale_factor(), self.opts.quickbar_rows, self.shortcuts.len());
+        let layout = quickbar_layout(
+            self.bars_size(renderer.size(), window.scale_factor()),
+            window.scale_factor(),
+            self.opts.quickbar_rows,
+            self.shortcuts.len(),
+        );
         layout.hit((self.cursor.x, self.cursor.y))
     }
 
@@ -7860,10 +8033,15 @@ impl App {
         let game = self.game.as_ref()?;
         let renderer = self.renderer.as_ref()?;
         let window = self.window.as_ref()?;
-        let bar =
-            quickbar_layout(renderer.size(), window.scale_factor(), self.opts.quickbar_rows, self.shortcuts.len())
-                .bar();
-        Some(craft_queue::Layout::new(renderer.size(), window.scale_factor(), bar[0], game.world.craft_queue.len()))
+        let bar = quickbar_layout(
+            self.bars_size(renderer.size(), window.scale_factor()),
+            window.scale_factor(),
+            self.opts.quickbar_rows,
+            self.shortcuts.len(),
+        )
+        .bar();
+        let bars = self.bars_size(renderer.size(), window.scale_factor());
+        Some(craft_queue::Layout::new(bars, window.scale_factor(), bar[0], game.world.craft_queue.len()))
     }
 
     /// The queue's slot under the cursor, while the queue is shown.
@@ -7946,6 +8124,13 @@ impl App {
         if let GateHit::Shortcut(hit) = hit {
             if let shortcut_bar::Hit::Button(n) = hit {
                 self.shortcut_press(n, input, button, mods);
+            }
+            return true;
+        }
+        // The map's window takes the presses and the wheel on its frame: only its buttons and switches do anything.
+        if let GateHit::Window(hit) = hit {
+            if let Input::Mouse(MouseButton::Left) = input {
+                self.map_window_press(hit);
             }
             return true;
         }
@@ -8110,6 +8295,7 @@ fn tip_name(subject: Option<&tooltip::Subject>) -> String {
         Some(tooltip::Subject::Request { item, .. }) => format!("request {item}"),
         Some(tooltip::Subject::Shortcut { name, .. }) => format!("shortcut {name}"),
         Some(tooltip::Subject::Minimap { .. }) => "minimap".to_string(),
+        Some(tooltip::Subject::MapWindow { hit, .. }) => format!("map {hit:?}"),
         Some(tooltip::Subject::Text(text)) => format!("text {text}"),
         Some(tooltip::Subject::Title(text)) => format!("title {text}"),
         None => "none".to_string(),

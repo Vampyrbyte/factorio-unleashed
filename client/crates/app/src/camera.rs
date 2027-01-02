@@ -202,6 +202,15 @@ impl Camera {
         self.zoom_anchor = anchor;
     }
 
+    /// Puts the zoom at `zoom` at once, with no animation (the map's history goes back and forth to its places). The zoom
+    /// base stays, and the notches become the ones that give `zoom`, so that the wheel goes on from there on the same
+    /// steps: whole notches when `zoom` is on one.
+    pub fn jump_zoom(&mut self, zoom: f64) {
+        let n = (zoom / self.zoom_base).ln() / zoom_step(self.map).ln();
+        self.zoom_notches = if (n - n.round()).abs() < 1e-9 { n.round() } else { n };
+        self.zoom = zoom;
+    }
+
     /// Moves the camera by a mouse drag of `delta` physical pixels (the world follows the cursor).
     pub fn drag(&mut self, delta: DVec2) {
         self.centre -= delta / self.pixels_per_tile();
@@ -602,5 +611,25 @@ mod tests {
         };
         let (a, b) = (run(60), run(240));
         assert!((a - b).abs() < 0.01, "60 Hz {a} vs 240 Hz {b}");
+    }
+
+    /// A jump puts the zoom at once, and the wheel goes on from it on the map's steps: three notches out, a jump to
+    /// 0.25 and back, then a notch lands on the map's steps exactly.
+    #[test]
+    fn a_jump_zoom_keeps_the_wheel_on_the_map_steps() {
+        let mut cam = Camera::new();
+        cam.set_map(true);
+        cam.zoom_at(-3.0, DVec2::ZERO);
+        assert!((cam.zoom_target() - MAP_ZOOM / 2.0).abs() < 1e-12, "three notches out halve the zoom");
+        cam.jump_zoom(0.25);
+        assert_eq!(cam.zoom(), 0.25, "at once");
+        assert!((cam.zoom_target() - 0.25).abs() < 1e-12);
+        cam.jump_zoom(0.125);
+        assert_eq!(cam.zoom(), 0.125);
+        cam.zoom_at(1.0, DVec2::ZERO);
+        let one_notch_in = MAP_ZOOM * 2f64.powf(-2.0 / 3.0);
+        assert!((cam.zoom_target() - one_notch_in).abs() < 1e-12, "a notch from the jump is on the map's steps");
+        cam.zoom_at(-1.0, DVec2::ZERO);
+        assert!((cam.zoom_target() - 0.125).abs() < 1e-12, "and back, on the step");
     }
 }

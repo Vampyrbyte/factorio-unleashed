@@ -132,6 +132,12 @@ pub enum Subject {
     Minimap {
         key: Option<String>,
     },
+    /// A button or a layer switch of the map's window: what it is (its words), and the key that does its control when
+    /// the user has one (the search's).
+    MapWindow {
+        hit: crate::map_window::Hit,
+        key: Option<String>,
+    },
 }
 
 /// A box to show: what it is about, and where it hangs. `anchor` is a rectangle in window pixels (a slot's, or a
@@ -201,6 +207,15 @@ fn minimap_parts(text: &str, key: Option<&str>, shift: &str) -> Tip {
         parts.push(Part::Runs(key_runs(second, shift)));
     }
     Tip { parts }
+}
+
+/// The box of a button or a switch of the map's window: its name from the game's words, with the key when the user has
+/// one. The game's text may carry its own key in brackets, which is left out. A frame has no box (`Tip` is empty).
+pub fn map_window_tip(hit: crate::map_window::Hit, key: Option<&str>, words: &Words) -> Tip {
+    let Some((section, name)) = crate::map_window::words(hit) else { return Tip::default() };
+    let text = words.ui(section, name);
+    let name = text.split(" (").next().unwrap_or(text);
+    Tip { parts: vec![Part::DarkTitle { name: name.to_string(), key: key.map(str::to_string) }] }
 }
 
 /// The pieces of a line of the game's text. `__CONTROL_KEY_SHIFT__` is the Shift key's name (`shift`), in the key's
@@ -773,6 +788,7 @@ fn tips_for(
             vec![shortcut_tip(name, key.as_deref(), item.as_deref(), words)]
         }
         Subject::Minimap { key } => vec![minimap_tip(key.as_deref(), words)],
+        Subject::MapWindow { hit, key } => vec![map_window_tip(*hit, key.as_deref(), words)],
         // A recipe the world doesn't list (a machine's, say) has no ingredients to show: its name alone.
         Subject::Recipe(name) => {
             let Some(recipe) = recipes.iter().find(|r| &r.name == name) else {

@@ -69,6 +69,14 @@ impl Layout {
         [x.round() as u32, y.round() as u32, w.round() as u32, h.round() as u32]
     }
 
+    /// The same layout moved by `dx` and `dy` interface pixels (times the scale): to the left with a negative `dx`, down
+    /// with a positive `dy`. The map's window moves the minimap into its hole this way.
+    pub fn moved(self, dx: f64, dy: f64) -> Layout {
+        let (x, y) = (dx * self.scale, dy * self.scale);
+        let shift = |r: [f64; 4]| [r[0] + x, r[1] + y, r[2], r[3]];
+        Layout { frame: shift(self.frame), picture: shift(self.picture), ..self }
+    }
+
     /// Whether the point (window pixels) is on the frame, the whole of it.
     pub fn hit(&self, point: (f64, f64)) -> bool {
         let [x, y, w, h] = self.frame;
@@ -156,6 +164,15 @@ mod tests {
         let at_two = Layout::new((1856, 1016), 2.0);
         assert_eq!(at_two.frame(), [1368.0, 8.0, 480.0, 480.0], "twice the size at scale 2");
         assert_eq!(at_two.picture_px(), [1384, 24, 448, 448]);
+    }
+
+    #[test]
+    fn moved_shifts_the_frame_and_the_picture_by_interface_pixels() {
+        let moved = Layout::new((1856, 1016), 1.0).moved(-12.0, 40.0);
+        assert_eq!(moved.frame(), [1600.0, 44.0, 240.0, 240.0], "12 left and 40 down");
+        assert_eq!(moved.picture_px(), [1608, 52, 224, 224]);
+        let two = Layout::new((1856, 1016), 2.0).moved(-12.0, 40.0);
+        assert_eq!(two.frame(), [1344.0, 88.0, 480.0, 480.0], "the offsets are scaled too");
     }
 
     #[test]
