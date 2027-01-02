@@ -22,6 +22,8 @@ const TOP_PAD: f64 = 4.0;
 const TITLE_H: f64 = 30.0;
 /// A dark box's one line (a group's name): 26 high.
 const NAME_H: f64 = 26.0;
+/// A dark title's band.
+const DARK_TITLE_H: f64 = 28.0;
 const LINE_H: f64 = 20.0;
 const ROW_H: f64 = 36.0;
 const LINE_PART_H: f64 = 8.0;
@@ -45,6 +47,8 @@ pub const SLOT_SHIFT: f64 = 8.0;
 
 /// The label colour (255, 230, 192), and the colours of a row (248, 167, 56 orange; 254, 141, 141 red).
 const LABEL: [f32; 4] = [1.0, 230.0 / 255.0, 192.0 / 255.0, 1.0];
+/// The colour the game writes keys in.
+const KEY: [f32; 4] = [128.0 / 255.0, 206.0 / 255.0, 240.0 / 255.0, 1.0];
 const ORANGE: [f32; 4] = [248.0 / 255.0, 167.0 / 255.0, 56.0 / 255.0, 1.0];
 const RED: [f32; 4] = [254.0 / 255.0, 141.0 / 255.0, 141.0 / 255.0, 1.0];
 /// The thin rule between a recipe's ingredients and its time (118 grey).
@@ -73,6 +77,8 @@ pub enum RowColour {
 pub enum Part {
     /// The box's title, on its own band above the body, in the colour given (a quality's) or black.
     Title(String, Option<[f32; 4]>),
+    /// A dark box's title: a shortcut's name, and its key in brackets when it has one.
+    DarkTitle { name: String, key: Option<String> },
     /// A dark box's one line of text, in the default face: a crafting group's tab. Such a box has no body.
     Name(String),
     /// A text, wrapped at 356 pixels.
@@ -161,20 +167,23 @@ pub fn item_tip(
     Tip { parts }
 }
 
-/// The box of a shortcut button: its name from the interface's words, with the key in brackets when there is one ("Copy
-/// (Control + C)"), then the description of its item when it has one.
+/// The box of a shortcut button: its name, with the key when there is one ("Copy (Control + C)"), then the description
+/// of its item when it has one.
 pub fn shortcut_tip(name: &str, key: Option<&str>, item: Option<&str>, words: &Words) -> Tip {
-    let label = words.shortcut(name);
-    let title = match key {
-        Some(key) => format!("{label} ({key})"),
-        None => label.to_string(),
-    };
-    let mut parts = vec![Part::Title(title, None)];
+    let mut parts = vec![Part::DarkTitle { name: words.shortcut(name).to_string(), key: key.map(str::to_string) }];
     let description = item.and_then(|item| words.items.get(item)).map_or("", |word| word.description.as_str());
     if !description.is_empty() {
         parts.push(Part::Text(description.to_string()));
     }
     Tip { parts }
+}
+
+/// A dark title's pieces with their colours: the name, and the key between its brackets.
+fn dark_title(name: &str, key: Option<&str>) -> Vec<(String, [f32; 4])> {
+    match key {
+        Some(key) => vec![(format!("{name} ("), LABEL), (key.to_string(), KEY), (")".to_string(), LABEL)],
+        None => vec![(name.to_string(), LABEL)],
+    }
 }
 
 /// The box of a vehicle's logistic request: the item's name with "description" / "logistic-request" in brackets, the
@@ -523,6 +532,7 @@ fn height_of(part: &Part, lines: usize) -> f64 {
     match part {
         Part::Text(_) => LINE_H * lines as f64,
         Part::Title(..) | Part::Pair { .. } | Part::Heading(_) | Part::Time(_) => LINE_H,
+        Part::DarkTitle { .. } => DARK_TITLE_H,
         Part::Name(_) => NAME_H,
         Part::Row { .. } => ROW_H,
         Part::Line | Part::Rule => LINE_PART_H,
@@ -546,7 +556,7 @@ fn content_width(part: &Part, lines: &[String], m: &mut impl Measure) -> f64 {
             INDENT + CLOCK + CLOCK_GAP + m.width(Face::Bold, number) + m.width(Face::Plain, &rest)
         }
         Part::Rule => INDENT,
-        Part::Line | Part::Name(_) => 0.0,
+        Part::Line | Part::Name(_) | Part::DarkTitle { .. } => 0.0,
     }
 }
 
@@ -578,6 +588,12 @@ pub fn lay_out(tip: &Tip, m: &mut impl Measure) -> Laid {
         Some(Part::Title(text, _)) => {
             width = width.max(m.width(Face::Bold, text));
             title_h = TITLE_H;
+            first = 1;
+        }
+        Some(Part::DarkTitle { name, key }) => {
+            let pieces = dark_title(name, key.as_deref());
+            width = width.max(pieces.iter().map(|(text, _)| m.width(Face::Semibold, text)).sum());
+            title_h = DARK_TITLE_H;
             first = 1;
         }
         Some(Part::Name(text)) => {
@@ -830,8 +846,9 @@ fn draw_tip(
 ) {
     let [x, y] = at;
     let width = laid.width * s;
-    // A group's dark box is one band in its own frame; the others have a title band in the light frame.
-    let dark = matches!(tip.parts.first(), Some(Part::Name(_)));
+    // A group's dark box is one band in its own frame, and a shortcut's title has that frame too; the others have a
+    // title band in the light frame.
+    let dark = matches!(tip.parts.first(), Some(Part::Name(_) | Part::DarkTitle { .. }));
     let band = if dark { "tooltip_frame" } else { "tooltip_title_frame_light" };
     if laid.title_h > 0.0
         && let Some(frame) = gui.frames.get(band)
@@ -846,6 +863,13 @@ fn draw_tip(
     match tip.parts.first().filter(|_| laid.title_h > 0.0) {
         Some(Part::Title(text, colour)) => {
             put(ui, renderer, gui, out, Face::Bold, text, (SIDE, 14.0), colour.unwrap_or(BLACK), s, at)
+        }
+        Some(Part::DarkTitle { name, key }) => {
+            let mut x = SIDE;
+            for (text, colour) in dark_title(name, key.as_deref()) {
+                put(ui, renderer, gui, out, Face::Semibold, &text, (x, DARK_TITLE_H / 2.0), colour, s, at);
+                x += width_of(ui, gui, s, Face::Semibold, &text);
+            }
         }
         Some(Part::Name(text)) => put(ui, renderer, gui, out, Face::Plain, text, (SIDE, NAME_H / 2.0), WHITE, s, at),
         _ => {}
@@ -908,7 +932,7 @@ fn draw_tip(
                 let w = width - (INDENT + SIDE) * s;
                 fill(ui, renderer, out, [left, y + (top + 3.0) * s, w, s], RULE);
             }
-            Part::Title(..) | Part::Name(_) => {}
+            Part::Title(..) | Part::Name(_) | Part::DarkTitle { .. } => {}
         }
     }
 }
@@ -1421,13 +1445,13 @@ mod tests {
         words.shortcuts.insert("copy".to_string(), word("Copy", ""));
         words.items.insert("copy-paste-tool".to_string(), word("Copy", "Save an area."));
         let keyed = shortcut_tip("copy", Some("Control + C"), Some("copy-paste-tool"), &words);
-        assert_eq!(
-            keyed.parts,
-            vec![Part::Title("Copy (Control + C)".to_string(), None), Part::Text("Save an area.".to_string())]
-        );
+        let title = |key: Option<&str>| Part::DarkTitle { name: "Copy".to_string(), key: key.map(str::to_string) };
+        assert_eq!(keyed.parts, vec![title(Some("Control + C")), Part::Text("Save an area.".to_string())]);
+        let written: String = dark_title("Copy", Some("Control + C")).into_iter().map(|(text, _)| text).collect();
+        assert_eq!(written, "Copy (Control + C)");
         let bare = shortcut_tip("copy", None, Some("copy-paste-tool"), &words);
-        assert_eq!(bare.parts[0], Part::Title("Copy".to_string(), None), "no key: the name alone");
+        assert_eq!(bare.parts[0], title(None), "no key: the name alone");
         let no_item = shortcut_tip("copy", None, None, &words);
-        assert_eq!(no_item.parts, vec![Part::Title("Copy".to_string(), None)], "no item: no description");
+        assert_eq!(no_item.parts, vec![title(None)], "no item: no description");
     }
 }
