@@ -68,8 +68,18 @@ pub fn quads(charts: &Charts, centre: DVec2, pixels_per_tile: f64, rect: [u32; 4
 
 /// The character's dot: at `at` (tiles), with a radius of `radius` tiles.
 pub fn player_dot(at: DVec2, centre: DVec2, pixels_per_tile: f64, rect: [u32; 4], radius: f64) -> ChartDot {
+    dot(at, centre, pixels_per_tile, rect, radius * pixels_per_tile)
+}
+
+/// The character's dot on the minimap: a radius of `radius` tiles, and at least `min` window pixels.
+pub fn minimap_dot(at: DVec2, centre: DVec2, pixels_per_tile: f64, rect: [u32; 4], radius: f64, min: f64) -> ChartDot {
+    dot(at, centre, pixels_per_tile, rect, (radius * pixels_per_tile).max(min))
+}
+
+/// A dot at `at` (tiles), with its radius in window pixels.
+fn dot(at: DVec2, centre: DVec2, pixels_per_tile: f64, rect: [u32; 4], radius_px: f64) -> ChartDot {
     let p = window_of(at, centre, pixels_per_tile, rect);
-    ChartDot { at: p.as_vec2().into(), radius: (radius * pixels_per_tile) as f32, colour: PLAYER_COLOUR }
+    ChartDot { at: p.as_vec2().into(), radius: radius_px as f32, colour: PLAYER_COLOUR }
 }
 
 #[cfg(test)]
@@ -182,5 +192,15 @@ mod tests {
         assert_eq!(dot.radius, 24.0, "3 tiles at 8 pixels a tile");
         assert_eq!(dot.at, [58.0, 50.0]);
         assert_eq!(dot.colour, [1.0, 168.0 / 255.0, 54.0 / 255.0, 1.0]);
+    }
+
+    /// The minimap's dot is its radius in tiles, but at least the minimum in pixels: a small zoom keeps the minimum.
+    #[test]
+    fn the_minimap_dot_keeps_a_minimum_radius() {
+        let big = minimap_dot(DVec2::ZERO, DVec2::ZERO, 32.0, [0, 0, 100, 100], PLAYER_RADIUS, 1.5);
+        assert_eq!(big.radius, 96.0, "3 tiles at 32 pixels a tile");
+        let small = minimap_dot(DVec2::ZERO, DVec2::ZERO, 0.25, [0, 0, 100, 100], PLAYER_RADIUS, 1.5);
+        assert_eq!(small.radius, 1.5, "3 tiles is 0.75 pixels here: the minimum");
+        assert_eq!(small.at, [50.0, 50.0]);
     }
 }

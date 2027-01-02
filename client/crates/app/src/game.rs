@@ -123,6 +123,13 @@ pub struct FloorPreview {
     pub tiles: Vec<([i64; 2], FloorVerdict)>,
 }
 
+/// Which map asks the bridge for charts: the map view, or the minimap (see `Game::ask_charts`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Asking {
+    Map,
+    Minimap,
+}
+
 pub struct Game {
     reveal: Reveal,
     conn: Connection,
@@ -222,8 +229,12 @@ pub struct Game {
     pub hovered: Option<Picked>,
     /// The game's charts the map shows, by chunk (see `chart`).
     pub charts: Charts,
-    /// Says which chunks' charts to ask for while the map shows them.
+    /// Says which chunks' charts to ask for while the map view shows them.
     asker: Asker,
+    /// Says which chunks' charts to ask for while the minimap shows them.
+    minimap_asker: Asker,
+    /// Which of the two askers asks now (None: neither), see `ask_charts`.
+    asking: Option<Asking>,
     /// The clock the asker's times are counted from.
     chart_clock: std::time::Instant,
     /// What the hand holds to build with (the quickbar, pipette, rotate and flip; see `hand`).
@@ -392,6 +403,8 @@ impl Game {
             hovered: None,
             charts: Charts::new(),
             asker: Asker::default(),
+            minimap_asker: Asker::default(),
+            asking: None,
             chart_clock: std::time::Instant::now(),
             hand: Hand::default(),
             area: AreaHand::default(),
@@ -624,6 +637,7 @@ impl Game {
                         // A chart answers the map's ask, whatever it holds (a picture that doesn't unpack too).
                         ServerMsg::Chart(chart) => {
                             self.asker.answered(chart.cx, chart.cy);
+                            self.minimap_asker.answered(chart.cx, chart.cy);
                             if let Some((slot, pixels)) = self.charts.take(chart) {
                                 renderer.upload_chart(slot, &pixels);
                             }
@@ -632,6 +646,8 @@ impl Game {
                             // The charts belong to the session and the surface: they are asked for again.
                             self.charts.clear();
                             self.asker.clear();
+                            self.minimap_asker.clear();
+                            self.asking = None;
                             self.tracks.clear();
                             self.predicted.clear();
                             self.walk.clear();
@@ -926,12 +942,30 @@ impl Game {
         self.terrain_dirty.len()
     }
 
-    /// Asks the bridge for the charts of the chunks in `area`, when the asker says it is time (see `Asker::next`).
-    pub fn ask_charts(&mut self, area: Area, now: std::time::Instant) {
+    /// Asks the bridge for the charts of `ask`'s area, for the map view or the minimap, when that asker says it is time
+    /// (see `Asker::next`). None asks for nothing. The bridge drops an unfinished request when a new one comes, so only
+    /// one of the two asks at a time: when the asking changes, the asker that takes over is cleared.
+    pub fn ask_charts(&mut self, ask: Option<(Asking, Area)>, now: std::time::Instant) {
+        let who = ask.map(|(who, _)| who);
+        if who != self.asking
+            && let Some(who) = who
+        {
+            self.asker_of(who).clear();
+        }
+        self.asking = who;
+        let Some((who, area)) = ask else { return };
         let secs = now.duration_since(self.chart_clock).as_secs_f64();
-        if let Some([x1, y1, x2, y2]) = self.asker.next(area, secs) {
+        if let Some([x1, y1, x2, y2]) = self.asker_of(who).next(area, secs) {
             let request = self.charts.request(x1, y1, x2, y2);
             self.send(request);
+        }
+    }
+
+    /// The asker of `who`.
+    fn asker_of(&mut self, who: Asking) -> &mut Asker {
+        match who {
+            Asking::Map => &mut self.asker,
+            Asking::Minimap => &mut self.minimap_asker,
         }
     }
 

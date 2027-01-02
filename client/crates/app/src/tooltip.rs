@@ -91,6 +91,8 @@ pub enum Part {
     Row { icon: IconOf, amount: String, name: String, colour: RowColour },
     /// A crafting time, with the clock before it: its number and unit are drawn bold ("0.5 s Crafting time").
     Time(String),
+    /// A line of text in pieces, each flagged when it is in the key's colour (a control's name, as the game writes it).
+    Runs(Vec<(String, bool)>),
     /// The body line: a dark pixel above a light one, across the box.
     Line,
     /// The thin grey rule across a recipe's rows, from the indent.
@@ -125,6 +127,10 @@ pub enum Subject {
         name: String,
         key: Option<String>,
         item: Option<String>,
+    },
+    /// The minimap: the map's name, and the key that opens the map when the user has one.
+    Minimap {
+        key: Option<String>,
     },
 }
 
@@ -176,6 +182,52 @@ pub fn shortcut_tip(name: &str, key: Option<&str>, item: Option<&str>, words: &W
         parts.push(Part::Text(description.to_string()));
     }
     Tip { parts }
+}
+
+/// The box of the minimap: the map's name with its key when there is one, then the line on Shift and the wheel (see
+/// [`minimap_parts`]).
+pub fn minimap_tip(key: Option<&str>, words: &Words) -> Tip {
+    let shift = words.ui("control-keys", "shift");
+    minimap_parts(words.ui("gui-side-menu", "map"), key, shift)
+}
+
+/// The minimap's box from the game's text for its map button: two lines split at a backslash and an n. The first is the
+/// name, before " (" (the key is `key`, in its brackets); the second is a line of control runs (see [`key_runs`]).
+fn minimap_parts(text: &str, key: Option<&str>, shift: &str) -> Tip {
+    let (first, second) = text.split_once("\\n").unwrap_or((text, ""));
+    let name = first.split(" (").next().unwrap_or(first);
+    let mut parts = vec![Part::DarkTitle { name: name.to_string(), key: key.map(str::to_string) }];
+    if !second.is_empty() {
+        parts.push(Part::Runs(key_runs(second, shift)));
+    }
+    Tip { parts }
+}
+
+/// The pieces of a line of the game's text. `__CONTROL_KEY_SHIFT__` is the Shift key's name (`shift`), in the key's
+/// colour; the part between `__CONTROL_STYLE_BEGIN__` and `__CONTROL_STYLE_END__` is in the key's colour too; the rest
+/// is plain. Other placeholders are kept as they are.
+fn key_runs(line: &str, shift: &str) -> Vec<(String, bool)> {
+    const SHIFT: &str = "__CONTROL_KEY_SHIFT__";
+    const BEGIN: &str = "__CONTROL_STYLE_BEGIN__";
+    const END: &str = "__CONTROL_STYLE_END__";
+    let mut runs = Vec::new();
+    let mut rest = line;
+    while !rest.is_empty() {
+        if let Some(after) = rest.strip_prefix(SHIFT) {
+            runs.push((shift.to_string(), true));
+            rest = after;
+        } else if let Some(after) = rest.strip_prefix(BEGIN) {
+            let end = after.find(END).unwrap_or(after.len());
+            runs.push((after[..end].to_string(), true));
+            rest = after.get(end + END.len()..).unwrap_or("");
+        } else {
+            // Plain text, up to the next placeholder (the first character is never one: it was checked above).
+            let next = rest.match_indices("__CONTROL_").map(|(i, _)| i).find(|&i| i > 0).unwrap_or(rest.len());
+            runs.push((rest[..next].to_string(), false));
+            rest = &rest[next..];
+        }
+    }
+    runs
 }
 
 /// A dark title's pieces with their colours: the name, and the key between its brackets.
@@ -531,7 +583,7 @@ impl Laid {
 fn height_of(part: &Part, lines: usize) -> f64 {
     match part {
         Part::Text(_) => LINE_H * lines as f64,
-        Part::Title(..) | Part::Pair { .. } | Part::Heading(_) | Part::Time(_) => LINE_H,
+        Part::Title(..) | Part::Pair { .. } | Part::Heading(_) | Part::Time(_) | Part::Runs(_) => LINE_H,
         Part::DarkTitle { .. } => DARK_TITLE_H,
         Part::Name(_) => NAME_H,
         Part::Row { .. } => ROW_H,
@@ -556,6 +608,7 @@ fn content_width(part: &Part, lines: &[String], m: &mut impl Measure) -> f64 {
             INDENT + CLOCK + CLOCK_GAP + m.width(Face::Bold, number) + m.width(Face::Plain, &rest)
         }
         Part::Rule => INDENT,
+        Part::Runs(runs) => runs.iter().map(|(text, _)| m.width(Face::Plain, text)).sum(),
         Part::Line | Part::Name(_) | Part::DarkTitle { .. } => 0.0,
     }
 }
@@ -719,6 +772,7 @@ fn tips_for(
         Subject::Shortcut { name, key, item } => {
             vec![shortcut_tip(name, key.as_deref(), item.as_deref(), words)]
         }
+        Subject::Minimap { key } => vec![minimap_tip(key.as_deref(), words)],
         // A recipe the world doesn't list (a machine's, say) has no ingredients to show: its name alone.
         Subject::Recipe(name) => {
             let Some(recipe) = recipes.iter().find(|r| &r.name == name) else {
@@ -892,6 +946,14 @@ fn draw_tip(
             }
             Part::Heading(text) => {
                 put(ui, renderer, gui, out, Face::Bold, &format!("{text}:"), (SIDE, middle), LABEL, s, at);
+            }
+            Part::Runs(runs) => {
+                let mut x = SIDE;
+                for (text, key) in runs {
+                    let colour = if *key { KEY } else { WHITE };
+                    put(ui, renderer, gui, out, Face::Plain, text, (x, middle), colour, s, at);
+                    x += width_of(ui, gui, s, Face::Plain, text);
+                }
             }
             Part::Row { icon, amount, name, colour } => {
                 let rgb = match colour {
@@ -1453,5 +1515,44 @@ mod tests {
         assert_eq!(bare.parts[0], title(None), "no key: the name alone");
         let no_item = shortcut_tip("copy", None, None, &words);
         assert_eq!(no_item.parts, vec![title(None)], "no item: no description");
+    }
+
+    /// The game's text for the map button, as `core.cfg` has it: its two lines are split at a literal backslash and n.
+    const MAP_TEXT: &str = "Map (__CONTROL__toggle-map__)\\n\
+        __CONTROL_KEY_SHIFT____CONTROL_STYLE_BEGIN__ + Mouse wheel__CONTROL_STYLE_END__ to zoom in and out.";
+
+    #[test]
+    fn the_minimap_box_is_the_map_name_with_its_key_and_the_shift_line() {
+        let tip = minimap_parts(MAP_TEXT, Some("Tab"), "Shift");
+        assert_eq!(
+            tip.parts,
+            vec![
+                Part::DarkTitle { name: "Map".into(), key: Some("Tab".into()) },
+                Part::Runs(vec![
+                    ("Shift".into(), true),
+                    (" + Mouse wheel".into(), true),
+                    (" to zoom in and out.".into(), false),
+                ]),
+            ]
+        );
+        let unbound = minimap_parts(MAP_TEXT, None, "Shift");
+        assert_eq!(unbound.parts[0], Part::DarkTitle { name: "Map".into(), key: None }, "no key: the name alone");
+    }
+
+    #[test]
+    fn a_text_with_one_line_has_no_runs() {
+        let tip = minimap_parts("Map", None, "Shift");
+        assert_eq!(tip.parts, vec![Part::DarkTitle { name: "Map".into(), key: None }]);
+    }
+
+    #[test]
+    fn key_runs_keep_other_placeholders_and_plain_text() {
+        assert_eq!(key_runs("plain text", "Shift"), vec![("plain text".to_string(), false)]);
+        assert_eq!(
+            key_runs("a __CONTROL__other__ b", "Shift"),
+            vec![("a ".to_string(), false), ("__CONTROL__other__ b".to_string(), false)],
+            "an unknown placeholder stays as it is"
+        );
+        assert_eq!(key_runs("", "Shift"), Vec::new());
     }
 }

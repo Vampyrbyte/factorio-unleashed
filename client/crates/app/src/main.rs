@@ -41,6 +41,7 @@ mod logistics;
 mod machine;
 mod machines;
 mod map_view;
+mod minimap;
 mod movers;
 mod offscreen;
 mod particles;
@@ -103,7 +104,7 @@ use control::{
 };
 use death_screen::{Change, DeathScreen};
 use floor_brush::FloorVerdict;
-use game::{Game, blueprint_things, clip_has_rails, pose_velocity, slots_of};
+use game::{Asking, Game, blueprint_things, clip_has_rails, pose_velocity, slots_of};
 use hand::{Hand, Slot, count, footprint};
 use input_script::{ClickKey, ComparatorSpot, Script, SettingSpot, Step, StringSpot};
 use keybinds::{AltKey, Control, Input, Keybinds, Mods, is_bound_input};
@@ -566,6 +567,10 @@ struct App {
     hand_item: quickbar::HandItem,
     /// The border of an area tool's drag, as it was last drawn (see `area_border`).
     area_border: area_border::AreaBorder,
+    /// The minimap's zoom, in notches from its start (see `minimap::zoom`).
+    minimap_notch: i32,
+    /// The minimap's frame as it was last drawn (see `minimap`).
+    minimap: minimap::Minimap,
     /// The info box of what the mouse is over, drawn over everything.
     tooltip: tooltip::Tooltip,
     /// The thing last logged as hovered (`tip:` lines in the log), for a script's checks.
@@ -860,6 +865,8 @@ impl App {
             craft_queue: craft_queue::Queue::default(),
             hand_item: quickbar::HandItem::default(),
             area_border: area_border::AreaBorder::default(),
+            minimap_notch: 0,
+            minimap: minimap::Minimap::default(),
             tooltip: tooltip::Tooltip::default(),
             tip_logged: None,
             script_shot: Vec::new(),
@@ -2785,6 +2792,27 @@ impl App {
         self.shortcut_layout()?.hit((self.cursor.x, self.cursor.y))
     }
 
+    /// The minimap's layout where it can be shown: as the bar is (see `bar_shown`), and not in an offscreen run. It
+    /// doesn't look at the chart, which the map view's zoom decides (see `minimap_layout`). None when it can't.
+    fn minimap_base(&self) -> Option<minimap::Layout> {
+        if self.opts.offscreen.is_some() || !self.bar_shown() {
+            return None;
+        }
+        let renderer = self.renderer.as_ref()?;
+        let window = self.window.as_ref()?;
+        Some(minimap::Layout::new(renderer.size(), window.scale_factor()))
+    }
+
+    /// The minimap's layout now: shown in the world, and on the map while the chart isn't (see `minimap_base`).
+    fn minimap_layout(&self) -> Option<minimap::Layout> {
+        if self.camera.shows_chart() { None } else { self.minimap_base() }
+    }
+
+    /// Whether the last cursor point is on the minimap. No window covers it: the windows lie over it.
+    fn minimap_point(&self) -> bool {
+        !self.window_covers() && self.minimap_layout().is_some_and(|layout| layout.hit((self.cursor.x, self.cursor.y)))
+    }
+
     /// The box of the shortcut button `n`: its name, with the first key the user's keybinds have for its control (when
     /// the client has that control), and the description of its item.
     fn shortcut_target(&self, n: usize, game: &Game) -> Option<tooltip::Target> {
@@ -3014,6 +3042,10 @@ impl App {
         let chest_aim = self.chest_aim();
         // The planner window's open pick, which its drawing marks orange.
         let planner_picking = self.planner_pick();
+        // The minimap's layout, and whether a window covers it: read here too. Its chart check is made once the camera
+        // has moved, see below.
+        let minimap_base = self.minimap_base();
+        let minimap_covered = self.window_covers();
         let (Some(window), Some(renderer)) = (&self.window, self.renderer.as_mut()) else { return Ok(()) };
         // Wait for an image first, then gather the newest state: less latency than the other
         // way round (the wait is up to a frame).
@@ -3053,6 +3085,11 @@ impl App {
         // The map's chart shows at the map's zoom and below it. Then the scene is drawn round the character, at the
         // map's zoom, so that far zooms don't stream the world; the chart covers it.
         let chart = self.camera.shows_chart();
+        // The minimap, where it shows (not while the chart does), and whether the mouse is on it.
+        let minimap = if chart { None } else { minimap_base };
+        let minimap_hover = self.cursor_inside
+            && !minimap_covered
+            && minimap.is_some_and(|layout| layout.hit((self.cursor.x, self.cursor.y)));
         let half_extent = if chart {
             viewport * 0.5 / (PIXELS_PER_TILE_AT_ZOOM_1 * camera::MAP_ZOOM)
         } else {
@@ -3060,6 +3097,7 @@ impl App {
         };
         let mut focus = self.camera.centre;
         let mut chart_panel: Option<ChartPanel> = None;
+        let mut mini_panel: Option<ChartPanel> = None;
         let mut boxes: &[unleashed_render::BoxInstance] = &[];
         let mut sprites: &[unleashed_render::SpriteInstance] = &[];
         let mut lighting = Lighting::default();
@@ -3733,9 +3771,11 @@ impl App {
             };
             if let Some(ui) = self.ui.as_mut() {
                 ui_changed |= self.area_border.update(ui, renderer, border, window.scale_factor());
+                ui_changed |= self.minimap.update(ui, game.gui_db(), minimap.map(|layout| (layout, minimap_hover)));
                 // The blueprint window's preview: its panel lies over the quads of the windows under it, so the
                 // picker, tooltip and held item lie over the preview.
                 let under = self.area_border.quads().len()
+                    + self.minimap.quads().len()
                     + self.inventory.quads().len()
                     + self.chest.quads().len()
                     + self.equipment_window.quads().len()
@@ -3756,6 +3796,8 @@ impl App {
                 if ui_changed {
                     let quads = [
                         self.area_border.quads(),
+                        // The minimap's frame lies under the windows, as the area border does.
+                        self.minimap.quads(),
                         self.inventory.quads(),
                         self.chest.quads(),
                         self.equipment_window.quads(),
@@ -3790,13 +3832,24 @@ impl App {
             // After the scene, so what it asked for counts as pending.
             shown = game.revealed(now);
             // The chunks held are drawn over the scene, and the ones in view not held are asked for.
+            // The map view asks while the chart shows, else the minimap asks while it is shown: never both (see
+            // `Game::ask_charts`). The minimap is centred on the character, or the camera without one.
+            let radius = game.gui_db().and_then(|db| db.chart_player_radius).unwrap_or(map_view::PLAYER_RADIUS);
+            let minimap_centre = player.unwrap_or(self.camera.centre);
+            let minimap_ppt = minimap::pixels_per_tile(self.minimap_notch, window.scale_factor());
+            let ask = if chart {
+                let ppt = self.camera.pixels_per_tile();
+                Some((Asking::Map, map_view::area(self.camera.centre, ppt, [0, 0, w, h])))
+            } else {
+                minimap
+                    .map(|layout| (Asking::Minimap, map_view::area(minimap_centre, minimap_ppt, layout.picture_px())))
+            };
+            if game.connected() {
+                game.ask_charts(ask, now);
+            }
             if chart {
                 let rect = [0, 0, w, h];
                 let ppt = self.camera.pixels_per_tile();
-                if game.connected() {
-                    game.ask_charts(map_view::area(self.camera.centre, ppt, rect), now);
-                }
-                let radius = game.gui_db().and_then(|db| db.chart_player_radius).unwrap_or(map_view::PLAYER_RADIUS);
                 let dots = player
                     .map(|at| map_view::player_dot(at, self.camera.centre, ppt, rect, radius))
                     .into_iter()
@@ -3804,6 +3857,19 @@ impl App {
                 chart_panel = Some(ChartPanel {
                     rect,
                     quads: map_view::quads(&game.charts, self.camera.centre, ppt, rect, true),
+                    dots,
+                });
+            } else if let Some(layout) = minimap {
+                let rect = layout.picture_px();
+                // The minimap's dot is at least 1.5 pixels at scale 1, so that a small zoom still shows it.
+                let min = 1.5 * window.scale_factor();
+                let dots = player
+                    .map(|at| map_view::minimap_dot(at, minimap_centre, minimap_ppt, rect, radius, min))
+                    .into_iter()
+                    .collect();
+                mini_panel = Some(ChartPanel {
+                    rect,
+                    quads: map_view::quads(&game.charts, minimap_centre, minimap_ppt, rect, false),
                     dots,
                 });
             }
@@ -3833,7 +3899,9 @@ impl App {
             view.ticks = ticks;
         }
         renderer.set_lighting(lighting);
-        renderer.set_charts(chart_panel, None);
+        // The minimap's panel lies after the quads before it: the area border's and its own frame's.
+        let mini = mini_panel.map(|panel| (self.area_border.quads().len() + self.minimap.quads().len(), panel));
+        renderer.set_charts(chart_panel, mini);
         // The death screen: while the character is dead, the picture over the frame (not in --spectate).
         if shown && !self.opts.spectate {
             let cursor = (self.cursor.x, self.cursor.y);
@@ -3903,6 +3971,8 @@ enum GateHit {
     Queue(usize),
     /// A shortcut button, or the shortcut bar's frame.
     Shortcut(shortcut_bar::Hit),
+    /// The minimap's frame, when no window covers it.
+    Minimap,
 }
 
 /// What an input does in the equipment window, decided before anything changes (see `App::equipment_work`).
@@ -4267,6 +4337,16 @@ impl App {
         // The shortcut bar stands clear of the windows below, and its buttons work while one is open.
         if let Some(shortcut_bar::Hit::Button(n)) = self.shortcut_point() {
             return self.shortcut_target(n, game);
+        }
+        // The minimap's box: its name with the map key, and the line on Shift and the wheel.
+        if self.minimap_point() {
+            let words = game.words()?;
+            let key = self.keybinds.bindings(Control::ToggleMap).first().map(|b| keybinds::describe_for(b, words));
+            return Some(tooltip::Target {
+                subject: tooltip::Subject::Minimap { key },
+                anchor: self.minimap_layout()?.frame(),
+                shift: 0.0,
+            });
         }
         // The equipment window stands in for the vehicle's: its pieces have their items' boxes, and nothing else does.
         if let Some(grid) = self.equipment_grid() {
@@ -7743,6 +7823,9 @@ impl App {
         if let Some(hit) = self.shortcut_point() {
             return Some(GateHit::Shortcut(hit));
         }
+        if self.minimap_point() {
+            return Some(GateHit::Minimap);
+        }
         self.bar_point().map(GateHit::Bar)
     }
 
@@ -7861,6 +7944,21 @@ impl App {
         if let GateHit::Shortcut(hit) = hit {
             if let shortcut_bar::Hit::Button(n) = hit {
                 self.shortcut_press(n, input, button, mods);
+            }
+            return true;
+        }
+        // The minimap: a left click opens or closes the map, as the map key does. Shift + wheel zooms the minimap, and a
+        // plain wheel goes on to the world's zoom.
+        if let GateHit::Minimap = hit {
+            match input {
+                Input::Mouse(MouseButton::Left) => self.set_map(!self.controls.map),
+                Input::WheelUp | Input::WheelDown => {
+                    match minimap::wheel(self.minimap_notch, input == Input::WheelUp, mods.shift) {
+                        Some(notch) => self.minimap_notch = notch,
+                        None => return false,
+                    }
+                }
+                _ => {}
             }
             return true;
         }
@@ -8009,6 +8107,7 @@ fn tip_name(subject: Option<&tooltip::Subject>) -> String {
         Some(tooltip::Subject::Group(name)) => format!("group {name}"),
         Some(tooltip::Subject::Request { item, .. }) => format!("request {item}"),
         Some(tooltip::Subject::Shortcut { name, .. }) => format!("shortcut {name}"),
+        Some(tooltip::Subject::Minimap { .. }) => "minimap".to_string(),
         Some(tooltip::Subject::Text(text)) => format!("text {text}"),
         Some(tooltip::Subject::Title(text)) => format!("title {text}"),
         None => "none".to_string(),
