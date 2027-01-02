@@ -13,15 +13,24 @@ use unleashed_render::{PIXELS_PER_TILE_AT_ZOOM_1, View};
 /// where the game switches to the map. (Further out the bridge would stream too much.)
 pub const MIN_ZOOM: f64 = 0.25;
 pub const MAX_ZOOM: f64 = 4.0;
-/// Zoom factor per mouse-wheel notch.
-const ZOOM_STEP: f64 = 1.1;
+/// The zoom the map opens at, and the zoom at which it shows the chart (and below it). The world's own zoom goes
+/// down to the same value here.
+pub const MAP_ZOOM: f64 = MIN_ZOOM;
+/// The least zoom on the map: 1/256, as the game's map goes.
+const MAP_MIN_ZOOM: f64 = 1.0 / 256.0;
+/// Zoom factor per mouse-wheel notch: 2^(1/3) on the map (three notches to a doubling), 2^(1/7) in the world, as the
+/// game's measured steps.
+fn zoom_step(map: bool) -> f64 {
+    2f64.powf(if map { 1.0 / 3.0 } else { 1.0 / 7.0 })
+}
 /// How fast an animated zoom closes on its target, in log space (1/s): most of a notch in
 /// ~100 ms, like the game's.
 const ZOOM_RATE: f64 = 20.0;
 
 /// Keyboard and edge-scroll pan speed, in physical pixels per second (so it feels the same at
-/// any zoom).
+/// any zoom). On the map it is faster, as the game's.
 const PAN_SPEED_PX: f64 = 1600.0;
+const MAP_PAN_SPEED_PX: f64 = 2750.0;
 /// How fast the pan velocity reaches the keys' (1/s): a ~100 ms ramp at start and a short
 /// glide at release, instead of a jolt that reads as a dropped frame.
 const PAN_RATE: f64 = 30.0;
@@ -70,13 +79,17 @@ pub struct Camera {
     pub auto_pan_px: f64,
     /// Keyboard/edge pan velocity, in physical pixels per second.
     pan_velocity: DVec2,
-    /// The zoom target is `zoom_base * ZOOM_STEP^zoom_notches`: counting notches, not
+    /// The zoom target is `zoom_base * zoom_step^zoom_notches`: counting notches, not
     /// multiplying, brings the zoom back to exactly where it started (1 stays exactly 1).
     zoom_base: f64,
     zoom_notches: f64,
     /// The screen point (physical pixels from the top-left) that stays put while zooming.
     zoom_anchor: DVec2,
     follow: Option<Follow>,
+    /// Whether the map view is on (see `set_map`).
+    map: bool,
+    /// The world's zoom target when the map opened, which comes back when it closes.
+    map_kept: f64,
 }
 
 impl Camera {
@@ -92,6 +105,8 @@ impl Camera {
             zoom_notches: 0.0,
             zoom_anchor: DVec2::ZERO,
             follow: None,
+            map: false,
+            map_kept: 1.0,
         }
     }
 
@@ -107,7 +122,30 @@ impl Camera {
     }
 
     pub fn zoom_target(&self) -> f64 {
-        self.zoom_base * ZOOM_STEP.powf(self.zoom_notches)
+        self.zoom_base * zoom_step(self.map).powf(self.zoom_notches)
+    }
+
+    /// Turns the map view on or off. On: the world's zoom target is kept aside and the zoom goes to `MAP_ZOOM` at once;
+    /// the limits become 1/256 to `MAX_ZOOM`. Off: the kept zoom comes back at once. Nothing happens when it is
+    /// already so.
+    pub fn set_map(&mut self, on: bool) {
+        if on == self.map {
+            return;
+        }
+        if on {
+            self.map_kept = self.zoom_target();
+            self.map = true;
+            self.set_zoom(MAP_ZOOM);
+        } else {
+            self.map = false;
+            self.set_zoom(self.map_kept);
+        }
+    }
+
+    /// Whether the map shows the chart: the map view is on, at the map's zoom or further out. Above it the map shows the
+    /// world, as the free camera does.
+    pub fn shows_chart(&self) -> bool {
+        self.map && self.zoom <= MAP_ZOOM * 1.0001
     }
 
     pub fn pixels_per_tile(&self) -> f64 {
@@ -120,7 +158,8 @@ impl Camera {
         self.animate_zoom(dt, viewport);
 
         let dir = self.keys.dir() + self.edge;
-        let want = dir.normalize_or_zero() * PAN_SPEED_PX;
+        let speed = if self.map { MAP_PAN_SPEED_PX } else { PAN_SPEED_PX };
+        let want = dir.normalize_or_zero() * speed;
         self.pan_velocity += (want - self.pan_velocity) * (1.0 - (-PAN_RATE * dt).exp());
         if want == DVec2::ZERO && self.pan_velocity.length() < SETTLE_PX_PER_SEC {
             self.pan_velocity = DVec2::ZERO;
@@ -150,8 +189,9 @@ impl Camera {
     /// (physical pixels from the top-left) where it is. In follow mode the anchor should be the
     /// screen centre, where the target is.
     pub fn zoom_at(&mut self, steps: f64, anchor: DVec2) {
-        let step = ZOOM_STEP.ln();
-        let lo = (MIN_ZOOM / self.zoom_base).ln() / step;
+        let step = zoom_step(self.map).ln();
+        let floor = if self.map { MAP_MIN_ZOOM } else { MIN_ZOOM };
+        let lo = (floor / self.zoom_base).ln() / step;
         let hi = (MAX_ZOOM / self.zoom_base).ln() / step;
         // Whole notches land exactly on whole notches; a touchpad's fractions pass through.
         let mut n = self.zoom_notches + steps;
@@ -233,11 +273,16 @@ impl Camera {
     /// pixel edges fall on physical pixel edges: sprites stay crisp and don't shimmer while
     /// panning. `viewport` is the render target size in pixels.
     pub fn view(&self, viewport: DVec2) -> View {
-        let ppt = self.pixels_per_tile();
-        // The world's position of the target's top-left corner, in pixels, rounded to whole pixels.
-        let corner_px = (self.centre * ppt - viewport * 0.5).round();
-        View { centre: (corner_px + viewport * 0.5) / ppt, pixels_per_tile: ppt, ticks: 0.0 }
+        snapped_view(self.centre, self.pixels_per_tile(), viewport)
     }
+}
+
+/// The view of `centre` at `pixels_per_tile`, snapped as `Camera::view` snaps its own.
+pub fn snapped_view(centre: DVec2, pixels_per_tile: f64, viewport: DVec2) -> View {
+    let ppt = pixels_per_tile;
+    // The world's position of the target's top-left corner, in pixels, rounded to whole pixels.
+    let corner_px = (centre * ppt - viewport * 0.5).round();
+    View { centre: (corner_px + viewport * 0.5) / ppt, pixels_per_tile: ppt, ticks: 0.0 }
 }
 
 #[cfg(test)]
@@ -296,11 +341,12 @@ mod tests {
         let mut cam = Camera::new();
         cam.zoom_at(1.0, VIEWPORT * 0.5);
         cam.update(1.0 / 240.0, VIEWPORT);
-        assert!(cam.zoom() > 1.0 && cam.zoom() < ZOOM_STEP, "part of the way after one frame");
+        let step = zoom_step(false);
+        assert!(cam.zoom() > 1.0 && cam.zoom() < step, "part of the way after one frame");
         for _ in 0..120 {
             cam.update(1.0 / 240.0, VIEWPORT);
         }
-        assert!((cam.zoom() - ZOOM_STEP).abs() < 1e-12, "settled exactly within half a second");
+        assert!((cam.zoom() - step).abs() < 1e-12, "settled exactly within half a second");
 
         cam.zoom_at(1000.0, VIEWPORT * 0.5);
         assert!((cam.zoom_target() - MAX_ZOOM).abs() < 1e-9);
@@ -323,7 +369,113 @@ mod tests {
             let now = cam.screen_to_world(cursor, VIEWPORT);
             assert!(under.distance(now) < 1e-9, "frame {frame}: {under} -> {now}");
         }
-        assert!((cam.zoom() - ZOOM_STEP.powi(4)).abs() < 1e-12);
+        assert!((cam.zoom() - zoom_step(false).powi(4)).abs() < 1e-12);
+    }
+
+    /// The map opens at 0.25 at once, and its limits are 1/256 and `MAX_ZOOM`.
+    #[test]
+    fn map_opens_at_its_zoom_and_has_its_limits() {
+        let mut cam = Camera::new();
+        cam.set_zoom(0.6);
+        cam.set_map(true);
+        assert_eq!(cam.zoom(), MAP_ZOOM);
+        assert!(cam.shows_chart());
+        cam.zoom_at(1000.0, VIEWPORT * 0.5);
+        assert!((cam.zoom_target() - MAX_ZOOM).abs() < 1e-9);
+        cam.zoom_at(-1000.0, VIEWPORT * 0.5);
+        assert!((cam.zoom_target() - 1.0 / 256.0).abs() < 1e-9);
+    }
+
+    /// The map's wheel step is 2^(1/3), the world's 2^(1/7); three notches down and three up come back to 0.25
+    /// exactly.
+    #[test]
+    fn map_steps_are_the_games() {
+        let mut cam = Camera::new();
+        cam.set_map(true);
+        cam.zoom_at(1.0, VIEWPORT * 0.5);
+        assert!((cam.zoom_target() - MAP_ZOOM * 2f64.powf(1.0 / 3.0)).abs() < 1e-12);
+        cam.zoom_at(-4.0, VIEWPORT * 0.5);
+        cam.zoom_at(3.0, VIEWPORT * 0.5);
+        assert_eq!(cam.zoom_target(), MAP_ZOOM);
+        for _ in 0..240 {
+            cam.update(1.0 / 240.0, VIEWPORT);
+        }
+        assert_eq!(cam.zoom(), MAP_ZOOM);
+        cam.zoom_at(-3.0, VIEWPORT * 0.5);
+        cam.zoom_at(3.0, VIEWPORT * 0.5);
+        assert_eq!(cam.zoom_target(), MAP_ZOOM, "three down and three up: exactly 0.25");
+    }
+
+    /// Opening, zooming and closing the map gives the world's zoom back exactly.
+    #[test]
+    fn closing_the_map_gives_the_world_zoom_back() {
+        let mut cam = Camera::new();
+        cam.zoom_at(2.0, VIEWPORT * 0.5);
+        for _ in 0..240 {
+            cam.update(1.0 / 240.0, VIEWPORT);
+        }
+        let before = cam.zoom();
+        cam.set_map(true);
+        cam.zoom_at(-5.0, VIEWPORT * 0.5);
+        cam.update(1.0 / 60.0, VIEWPORT);
+        cam.set_map(false);
+        assert_eq!(cam.zoom(), before);
+        assert_eq!(cam.zoom_target(), before);
+        assert!(!cam.shows_chart());
+        cam.set_map(false);
+        assert_eq!(cam.zoom(), before, "a second close does nothing");
+    }
+
+    /// The chart shows at the map's zoom and below it, and not above it.
+    #[test]
+    fn the_chart_shows_at_the_map_zoom_and_below() {
+        let mut cam = Camera::new();
+        cam.set_map(true);
+        assert!(cam.shows_chart());
+        cam.zoom_at(1.0, VIEWPORT * 0.5);
+        for _ in 0..240 {
+            cam.update(1.0 / 240.0, VIEWPORT);
+        }
+        assert!(!cam.shows_chart(), "zoomed in from the map: the world");
+        cam.zoom_at(-1.0, VIEWPORT * 0.5);
+        for _ in 0..240 {
+            cam.update(1.0 / 240.0, VIEWPORT);
+        }
+        assert!(cam.shows_chart());
+        cam.set_map(false);
+        assert!(!cam.shows_chart(), "the world never shows the chart");
+    }
+
+    /// The map pans at 2750 pixels a second, the world at 1600.
+    #[test]
+    fn map_pans_faster() {
+        let dt = 1.0 / 240.0;
+        // The pixels panned on the last frame of a two-second run at full speed.
+        let run = |map: bool| {
+            let mut cam = Camera::new();
+            cam.set_map(map);
+            cam.keys.right = true;
+            for _ in 0..480 {
+                cam.update(dt, VIEWPORT);
+            }
+            let before = cam.centre.x;
+            cam.update(dt, VIEWPORT);
+            (cam.centre.x - before) * cam.pixels_per_tile() / dt
+        };
+        assert!((run(true) - MAP_PAN_SPEED_PX).abs() < 1e-6, "map: {}", run(true));
+        assert!((run(false) - PAN_SPEED_PX).abs() < 1e-6, "world: {}", run(false));
+    }
+
+    /// The snapped view of a centre is the camera's own view of it.
+    #[test]
+    fn snapped_view_matches_the_camera_view() {
+        let mut cam = Camera::new();
+        cam.set_zoom(0.25);
+        cam.centre = DVec2::new(3.3, -7.9);
+        let a = cam.view(VIEWPORT);
+        let b = snapped_view(cam.centre, cam.pixels_per_tile(), VIEWPORT);
+        assert_eq!(a.centre, b.centre);
+        assert_eq!(a.pixels_per_tile, b.pixels_per_tile);
     }
 
     #[test]

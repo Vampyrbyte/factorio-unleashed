@@ -314,6 +314,9 @@ pub struct GuiDb {
     pub any_quality: Vec<Layer>,
     /// The drop-down's arrow: the `icon` of the `dropdown` style, when it can be read.
     pub dropdown_arrow: Option<Layer>,
+    /// The radius of the character's dot on the map, in tiles: `utility-constants` `default.chart`'s
+    /// `chart_player_circle_size`, when the dump gives it.
+    pub chart_player_radius: Option<f64>,
     /// Each `reactor`'s and heat-driven `boiler`'s temperature range, by entity name.
     pub heat: HashMap<String, HeatRange>,
     /// The lists of the planner windows (see [`PlannerDb`]).
@@ -1316,6 +1319,10 @@ impl GuiDb {
             disabled_tint: constant("equipment_disabled_tint"),
             disabled_background_tint: constant("equipment_disabled_background_tint").map(|c| [c[0], c[1], c[2]]),
         };
+        db.chart_player_radius = constants
+            .and_then(|c| c.get("chart"))
+            .and_then(|c| c.get("chart_player_circle_size"))
+            .and_then(Value::as_f64);
         for (kind, protos) in dump.as_object().into_iter().flatten() {
             if !kind.ends_with("-equipment") {
                 continue;
@@ -1875,6 +1882,14 @@ mod tests {
         assert_eq!(signal_parts("virtual/signal-A"), Some(("virtual", "signal-A")));
         assert_eq!(signal_parts("a/b/c"), Some(("a", "b/c")), "the name keeps its own slashes");
         assert_eq!(signal_parts("water"), None, "no kind, no signal");
+    }
+
+    #[test]
+    fn chart_player_radius_is_read_from_the_utility_constants() {
+        let dump = json!({"utility-constants": {"default": {"chart": {"chart_player_circle_size": 5}}}});
+        assert_eq!(GuiDb::from_dump(&dump).chart_player_radius, Some(5.0));
+        let none = json!({"utility-constants": {"default": {}}});
+        assert_eq!(GuiDb::from_dump(&none).chart_player_radius, None);
     }
 
     #[test]

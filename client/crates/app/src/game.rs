@@ -30,6 +30,7 @@ use crate::belt_drag::{BeltDrag, Spot, Step, Under};
 use crate::belt_sim::{BeltSim, LaneShape, Summary};
 use crate::belts::dir4;
 use crate::blueprint_window::{self, Part, PreviewThing};
+use crate::chart::{Area, Asker, Charts};
 use crate::control::{FastDrag, same_entity};
 use crate::effects::{DrawnExplosion, DrawnProjectile, Effects, PROJECTILE_LAG};
 use crate::floor_brush::{self, FloorVerdict};
@@ -219,6 +220,12 @@ pub struct Game {
     alt_log: alt_icons::CountLog,
     /// The entity the cursor is on, boxed in the scene (set by the app each frame).
     pub hovered: Option<Picked>,
+    /// The game's charts the map shows, by chunk (see `chart`).
+    pub charts: Charts,
+    /// Says which chunks' charts to ask for while the map shows them.
+    asker: Asker,
+    /// The clock the asker's times are counted from.
+    chart_clock: std::time::Instant,
     /// What the hand holds to build with (the quickbar, pipette, rotate and flip; see `hand`).
     pub hand: Hand,
     /// The area tools in the hand: a drag, the copy held to paste, and the copy the bridge answered with (see `area`).
@@ -383,6 +390,9 @@ impl Game {
             alt_turnings: 0,
             alt_log: alt_icons::CountLog::default(),
             hovered: None,
+            charts: Charts::new(),
+            asker: Asker::default(),
+            chart_clock: std::time::Instant::now(),
             hand: Hand::default(),
             area: AreaHand::default(),
             blueprint_info: None,
@@ -611,7 +621,17 @@ impl Game {
                             self.book_gather = BookGather::default();
                         }
                         ServerMsg::Clip(clip) => self.area.answer(clip.as_ref().clone()),
+                        // A chart answers the map's ask, whatever it holds (a picture that doesn't unpack too).
+                        ServerMsg::Chart(chart) => {
+                            self.asker.answered(chart.cx, chart.cy);
+                            if let Some((slot, pixels)) = self.charts.take(chart) {
+                                renderer.upload_chart(slot, &pixels);
+                            }
+                        }
                         ServerMsg::Welcome(_) | ServerMsg::Surface(_) => {
+                            // The charts belong to the session and the surface: they are asked for again.
+                            self.charts.clear();
+                            self.asker.clear();
                             self.tracks.clear();
                             self.predicted.clear();
                             self.walk.clear();
@@ -904,6 +924,15 @@ impl Game {
     /// Chunks whose terrain isn't complete yet.
     pub fn terrain_pending(&self) -> usize {
         self.terrain_dirty.len()
+    }
+
+    /// Asks the bridge for the charts of the chunks in `area`, when the asker says it is time (see `Asker::next`).
+    pub fn ask_charts(&mut self, area: Area, now: std::time::Instant) {
+        let secs = now.duration_since(self.chart_clock).as_secs_f64();
+        if let Some([x1, y1, x2, y2]) = self.asker.next(area, secs) {
+            let request = self.charts.request(x1, y1, x2, y2);
+            self.send(request);
+        }
     }
 
     /// Keeps the bridge streaming what the camera can see. `half_extent` is half the view, in tiles.

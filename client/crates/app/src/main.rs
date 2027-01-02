@@ -12,8 +12,6 @@ mod belts;
 mod blueprint_window;
 mod book_window;
 mod camera;
-// MC1c uses the charts and the asker.
-#[allow(dead_code)]
 mod chart;
 mod chest;
 mod chooser;
@@ -42,6 +40,7 @@ mod lighting;
 mod logistics;
 mod machine;
 mod machines;
+mod map_view;
 mod movers;
 mod offscreen;
 mod particles;
@@ -84,7 +83,9 @@ use unleashed_protocol::MapSide;
 use unleashed_protocol::{
     Amount, BlueprintIcon, BlueprintOk, BookTake, Command, Filter, Grid, ItemId, QualityInfo, Role, Target,
 };
-use unleashed_render::{Lighting, Panel, PresentMode, Renderer, SpriteInstance, UiQuad};
+use unleashed_render::{
+    ChartPanel, Lighting, PIXELS_PER_TILE_AT_ZOOM_1, Panel, PresentMode, Renderer, SpriteInstance, UiQuad,
+};
 use winit::application::ApplicationHandler;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
@@ -1015,6 +1016,39 @@ impl App {
         } else {
             PanKeys::default()
         };
+    }
+
+    /// Opens or closes the map view, as the map key and Escape do. It stops what the map key stops (mining,
+    /// building, shooting and so on). Opening puts the camera on the character, at the chart's zoom; closing puts it on
+    /// the character again and gives the world's zoom back.
+    fn set_map(&mut self, on: bool) {
+        if self.controls.map == on {
+            return;
+        }
+        let player = self.game.as_ref().and_then(|g| g.world.player).map(|(_, p)| DVec2::from(p));
+        self.controls.map = on;
+        self.camera.set_map(on);
+        self.dragging = false;
+        if on {
+            self.follow = false;
+            self.camera.stop_following();
+        } else {
+            self.follow = true;
+        }
+        if let Some(p) = player {
+            self.camera.jump_to(p);
+        }
+        self.controls.mine = false;
+        self.controls.floor_mine = None;
+        self.controls.pick = false;
+        self.controls.fast = None;
+        self.controls.paste = None;
+        self.controls.shoot = None;
+        self.controls.drop = None;
+        self.controls.use_hold.stop();
+        self.controls.stop_building();
+        self.sync_pan();
+        log::info!("map: {}", if on { "open" } else { "closed" });
     }
 
     fn mods(&self) -> Mods {
@@ -2384,6 +2418,11 @@ impl App {
         if self.area_press(input, pressed, mods) {
             return;
         }
+        // Escape closes the map, as the map key does.
+        if pressed && matches!(input, Input::Key(KeyCode::Escape)) && self.controls.map {
+            self.set_map(false);
+            return;
+        }
         // Asking for a chest starts nothing else with the press.
         if self.open_chest(input, pressed, mods) {
             return;
@@ -2479,24 +2518,7 @@ impl App {
             return;
         }
         if !spectate && self.keybinds.pressed(Control::ToggleMap, input, mods) {
-            self.controls.map = !self.controls.map;
-            self.dragging = false;
-            if self.controls.map {
-                self.follow = false;
-                self.camera.stop_following();
-            } else {
-                self.follow = true;
-            }
-            self.controls.mine = false;
-            self.controls.floor_mine = None;
-            self.controls.pick = false;
-            self.controls.fast = None;
-            self.controls.paste = None;
-            self.controls.shoot = None;
-            self.controls.drop = None;
-            self.controls.use_hold.stop();
-            self.controls.stop_building();
-            self.sync_pan();
+            self.set_map(!self.controls.map);
         }
         if !spectate
             && pressed
@@ -3028,7 +3050,16 @@ impl App {
             self.camera.edge = DVec2::new(axis(self.cursor.x, viewport.x), axis(self.cursor.y, viewport.y));
         }
         self.camera.update(dt, viewport);
-        let half_extent = viewport * 0.5 / self.camera.pixels_per_tile();
+        // The map's chart shows at the map's zoom and below it. Then the scene is drawn round the character, at the
+        // map's zoom, so that far zooms don't stream the world; the chart covers it.
+        let chart = self.camera.shows_chart();
+        let half_extent = if chart {
+            viewport * 0.5 / (PIXELS_PER_TILE_AT_ZOOM_1 * camera::MAP_ZOOM)
+        } else {
+            viewport * 0.5 / self.camera.pixels_per_tile()
+        };
+        let mut focus = self.camera.centre;
+        let mut chart_panel: Option<ChartPanel> = None;
         let mut boxes: &[unleashed_render::BoxInstance] = &[];
         let mut sprites: &[unleashed_render::SpriteInstance] = &[];
         let mut lighting = Lighting::default();
@@ -3039,6 +3070,13 @@ impl App {
         if let Some(game) = self.game.as_mut() {
             ticks = game.animation_ticks(now);
             if let Some(p) = game.update(renderer) {
+                // A new session closes the map, and the world's zoom comes back with it.
+                if self.controls.map {
+                    log::info!("map: closed");
+                }
+                self.controls.map = false;
+                self.camera.set_map(false);
+                self.camera.keys = PanKeys::default();
                 self.camera.jump_to(p);
             }
             chest_frame(game, &mut self.chest_session, Instant::now());
@@ -3524,7 +3562,11 @@ impl App {
             if is_dead && !self.was_dead && game.playing {
                 log::info!("died");
                 self.controls.release_all();
+                if self.controls.map {
+                    log::info!("map: closed");
+                }
                 self.controls.map = false;
+                self.camera.set_map(false);
                 self.inventory.set_open(false);
                 // The chest window goes, and a press waiting for its screen is dropped: `close` is sent for either.
                 let was_open = self.chest_session.open_unit().is_some();
@@ -3572,7 +3614,7 @@ impl App {
             let pose = game.player_pose(ticks);
             if game.playing && game.connected() && !is_dead {
                 let at = self.camera.screen_to_world(self.cursor, viewport);
-                game.hovered = if self.cursor_inside && !over_ui && game.area.held.is_none() {
+                game.hovered = if self.cursor_inside && !over_ui && game.area.held.is_none() && !chart {
                     game.pick(at.into())
                 } else {
                     None
@@ -3739,11 +3781,37 @@ impl App {
                     renderer.set_ui(&quads);
                 }
             }
-            game.follow_camera(self.camera.centre, half_extent);
-            lighting = game.scene(self.camera.centre, half_extent, ticks).2;
+            let player = game.world.player.map(|(_, p)| DVec2::from(p));
+            if chart {
+                focus = player.unwrap_or(self.camera.centre);
+            }
+            game.follow_camera(focus, half_extent);
+            lighting = game.scene(focus, half_extent, ticks).2;
             // After the scene, so what it asked for counts as pending.
             shown = game.revealed(now);
+            // The chunks held are drawn over the scene, and the ones in view not held are asked for.
+            if chart {
+                let rect = [0, 0, w, h];
+                let ppt = self.camera.pixels_per_tile();
+                if game.connected() {
+                    game.ask_charts(map_view::area(self.camera.centre, ppt, rect), now);
+                }
+                let radius = game.gui_db().and_then(|db| db.chart_player_radius).unwrap_or(map_view::PLAYER_RADIUS);
+                let dots = player
+                    .map(|at| map_view::player_dot(at, self.camera.centre, ppt, rect, radius))
+                    .into_iter()
+                    .collect();
+                chart_panel = Some(ChartPanel {
+                    rect,
+                    quads: map_view::quads(&game.charts, self.camera.centre, ppt, rect, true),
+                    dots,
+                });
+            }
             (sprites, boxes) = game.last_scene();
+            if chart {
+                // The chart covers the world, so no boxes are drawn.
+                boxes = &[];
+            }
         }
         let mut view = self.camera.view(viewport);
         view.ticks = ticks;
@@ -3759,7 +3827,13 @@ impl App {
             step = Some(measured);
         }
         self.last_view = Some((self.camera.centre, view.centre, zoom));
+        if chart {
+            // The scene is drawn round the character, as the chart's half extent says.
+            view = camera::snapped_view(focus, PIXELS_PER_TILE_AT_ZOOM_1 * camera::MAP_ZOOM, viewport);
+            view.ticks = ticks;
+        }
         renderer.set_lighting(lighting);
+        renderer.set_charts(chart_panel, None);
         // The death screen: while the character is dead, the picture over the frame (not in --spectate).
         if shown && !self.opts.spectate {
             let cursor = (self.cursor.x, self.cursor.y);

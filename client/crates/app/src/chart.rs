@@ -126,9 +126,16 @@ impl Charts {
         self.slots.iter_mut().for_each(|s| *s = None);
     }
 
-    /// The chunk's entry, if it is held.
+    /// The chunk's entry, if it is held. Nothing in the map view asks for one chunk (it walks `held`), so it is the
+    /// minimap's and the tests' to use.
+    #[allow(dead_code)]
     pub fn get(&self, cx: i32, cy: i32) -> Option<&Entry> {
         self.entries.get(&(cx, cy))
+    }
+
+    /// Every chunk held, with its entry (at most as many as there are slots, so a map view walks only these).
+    pub fn held(&self) -> impl Iterator<Item = ((i32, i32), &Entry)> {
+        self.entries.iter().map(|(key, entry)| (*key, entry))
     }
 
     /// The request for the chunks `x1..=x2`, `y1..=y2`, cut as the bridge cuts it (see `cut`), with the stamps held
