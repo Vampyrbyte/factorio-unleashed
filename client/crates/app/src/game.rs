@@ -13,7 +13,7 @@ use unleashed_assets::{
 };
 use unleashed_protocol::{
     BeltSimMsg, BlueprintStringPart, BookPart, Clip, ClipEntity, Command, Connection, EntityRecord, FIXED_ONE,
-    FloorItem, Flying, GunSlot, Guns, HeldStack, ItemId, NetEvent, Role, ServerMsg, Shot, Target,
+    FloorItem, Flying, GunSlot, Guns, HeldStack, ItemId, NetEvent, Role, ServerMsg, Shot, Tags, Target,
 };
 use unleashed_render::{
     BoxInstance, Lighting, Renderer, SPRITE_DISPLAY, SPRITE_GHOST, SPRITE_LIGHT, SPRITE_SHADOW, SpriteInstance,
@@ -123,6 +123,9 @@ pub struct FloorPreview {
     pub tiles: Vec<([i64; 2], FloorVerdict)>,
 }
 
+/// Seconds after which the map view asks for the tags again.
+const TAGS_AGAIN: f64 = 5.0;
+
 /// Which map asks the bridge for charts: the map view, or the minimap (see `Game::ask_charts`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Asking {
@@ -229,6 +232,10 @@ pub struct Game {
     pub hovered: Option<Picked>,
     /// The game's charts the map shows, by chunk (see `chart`).
     pub charts: Charts,
+    /// The surface's map tags, as the bridge last sent them (whatever surface). `tags_heard` is when, in seconds on
+    /// `chart_clock`.
+    pub tags: Option<Tags>,
+    tags_heard: Option<f64>,
     /// Says which chunks' charts to ask for while the map view shows them.
     asker: Asker,
     /// Says which chunks' charts to ask for while the minimap shows them.
@@ -402,6 +409,8 @@ impl Game {
             alt_log: alt_icons::CountLog::default(),
             hovered: None,
             charts: Charts::new(),
+            tags: None,
+            tags_heard: None,
             asker: Asker::default(),
             minimap_asker: Asker::default(),
             asking: None,
@@ -639,14 +648,20 @@ impl Game {
                             let heard = self.chart_clock.elapsed().as_secs_f64();
                             self.asker.answered(chart.cx, chart.cy, heard);
                             self.minimap_asker.answered(chart.cx, chart.cy, heard);
-                            if let Some((slot, pixels)) = self.charts.take(chart) {
+                            if let Some((slot, pixels)) = self.charts.take(chart, self.asking == Some(Asking::Map)) {
                                 renderer.upload_chart(slot, &pixels);
                             }
+                        }
+                        ServerMsg::Tags(tags) => {
+                            self.tags = Some(tags.clone());
+                            self.tags_heard = Some(self.chart_clock.elapsed().as_secs_f64());
                         }
                         ServerMsg::Welcome(_) | ServerMsg::Surface(_) => {
                             // The charts belong to the session and the surface: they are asked for again.
                             self.charts.clear();
                             self.asker.clear();
+                            self.tags = None;
+                            self.tags_heard = None;
                             self.minimap_asker.clear();
                             self.asking = None;
                             self.tracks.clear();
@@ -957,9 +972,20 @@ impl Game {
         let Some((who, area)) = ask else { return };
         let secs = now.duration_since(self.chart_clock).as_secs_f64();
         if let Some([x1, y1, x2, y2]) = self.asker_of(who).next(area, secs) {
-            let request = self.charts.request(x1, y1, x2, y2);
+            // The map view asks for train stops always, and for the tags when they are due; the minimap for neither.
+            let (layers, tags) = match who {
+                Asking::Map => ("s", Self::tags_due(self.tags_heard, secs)),
+                Asking::Minimap => ("", false),
+            };
+            let request = self.charts.request(x1, y1, x2, y2, layers, tags);
             self.send(request);
         }
+    }
+
+    /// Whether the map view should ask for the tags at `secs` (seconds on `chart_clock`): none came yet, or the last
+    /// came more than `TAGS_AGAIN` seconds before.
+    fn tags_due(heard: Option<f64>, secs: f64) -> bool {
+        heard.is_none_or(|heard| secs - heard > TAGS_AGAIN)
     }
 
     /// The asker of `who`.
@@ -4976,6 +5002,14 @@ mod tests {
 
     use super::*;
     use crate::joints::{E, N, W};
+
+    #[test]
+    fn the_map_view_asks_for_tags_when_none_came_or_the_last_is_over_5_seconds_old() {
+        assert!(Game::tags_due(None, 0.0), "none came yet");
+        assert!(!Game::tags_due(Some(10.0), 14.9), "came less than 5 seconds ago");
+        assert!(!Game::tags_due(Some(10.0), 15.0), "came 5 seconds ago: not yet over");
+        assert!(Game::tags_due(Some(10.0), 15.5), "came more than 5 seconds ago");
+    }
 
     #[test]
     fn a_death_jumps_to_its_place_once_and_a_welcome_without_a_character_keeps_it() {

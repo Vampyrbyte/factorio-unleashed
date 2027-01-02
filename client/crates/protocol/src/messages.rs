@@ -941,6 +941,26 @@ pub struct Chart {
     pub cy: i32,
     pub surface: u32,
     pub part: ChartPart,
+    /// The train stops of `ov` (`["s", x, y, name]`), positions in tiles. Empty unless the request asked for `s`.
+    pub stops: Vec<(f64, f64, String)>,
+}
+
+/// The surface's map tags (`tags`), the answer to a `map` that asked for them, or a tag change in the game.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Tags {
+    pub surface: u32,
+    pub list: Vec<Tag>,
+}
+
+/// One map tag: its number, its place in tiles, its text and its icon (`(type, name)`, e.g. `("item", "iron-plate")`).
+/// The icon is None when the tag has none.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Tag {
+    pub id: u32,
+    pub x: f64,
+    pub y: f64,
+    pub text: String,
+    pub icon: Option<(String, String)>,
 }
 
 /// What a chunk's chart answer says.
@@ -1152,6 +1172,8 @@ pub enum ServerMsg {
     PlannerInfo(Box<PlannerInfo>),
     /// `chart`: the game's own chart of one chunk, the answer to `Command::Map` (see [`Chart`]).
     Chart(Chart),
+    /// `tags`: every map tag on a surface (see [`Tags`]).
+    Tags(Tags),
     /// A message type the client doesn't handle yet.
     Other(String),
 }
@@ -1550,6 +1572,7 @@ pub fn parse_value(v: Value) -> Result<Envelope> {
             "bp" => ServerMsg::BlueprintString(Box::new(blueprint_string(&v))),
             "plw" => ServerMsg::PlannerInfo(Box::new(planner_info(&v))),
             "chart" => chart(&v)?,
+            "tags" => tags(&v)?,
             _ => ServerMsg::Other(t.clone()),
         })
     };
@@ -2572,7 +2595,51 @@ fn chart(v: &Value) -> Result<ServerMsg> {
         let stamp = v.get("st").and_then(Value::as_u64).context("chart: no `st`")?;
         ChartPart::Picture { stamp, visible: visible(v), packed }
     };
-    Ok(ServerMsg::Chart(Chart { cx: int("cx")? as i32, cy: int("cy")? as i32, surface: int("si")? as u32, part }))
+    let stops = array(v, "ov")
+        .iter()
+        .filter_map(|row| {
+            let a = row.as_array()?;
+            if a.first()?.as_str()? != "s" {
+                return None;
+            }
+            Some((fixed_tile(a.get(1)?)?, fixed_tile(a.get(2)?)?, a.get(3)?.as_str()?.to_owned()))
+        })
+        .collect();
+    Ok(ServerMsg::Chart(Chart {
+        cx: int("cx")? as i32,
+        cy: int("cy")? as i32,
+        surface: int("si")? as u32,
+        part,
+        stops,
+    }))
+}
+
+/// A fixed-point position (1/256 tile) as tiles; None when it isn't a whole number.
+fn fixed_tile(v: &Value) -> Option<f64> {
+    Some(v.as_i64()? as f64 / FIXED_ONE)
+}
+
+/// `tags`: `si` (the surface) is required. `l` holds `[id, x, y, text, icon type, icon name]` per tag, positions fixed;
+/// an icon name of "" means no icon. Malformed rows are left out.
+fn tags(v: &Value) -> Result<ServerMsg> {
+    let surface = v.get("si").and_then(Value::as_u64).context("tags: no `si`")? as u32;
+    let list = array(v, "l")
+        .iter()
+        .filter_map(|row| {
+            let a = row.as_array()?;
+            let icon_name = a.get(5)?.as_str()?;
+            let icon = (!icon_name.is_empty())
+                .then(|| (a.get(4).and_then(Value::as_str).unwrap_or("item").to_owned(), icon_name.to_owned()));
+            Some(Tag {
+                id: u32::try_from(a.first()?.as_u64()?).ok()?,
+                x: fixed_tile(a.get(1)?)?,
+                y: fixed_tile(a.get(2)?)?,
+                text: a.get(3)?.as_str()?.to_owned(),
+                icon,
+            })
+        })
+        .collect();
+    Ok(ServerMsg::Tags(Tags { surface, list }))
 }
 
 /// Whether a `chart` says its chunk is seen now (`v` 1).
@@ -3125,6 +3192,39 @@ mod tests {
         assert!(parse_line(r#"{"t":"chart","cx":0,"cy":0,"si":1,"n":32,"pal":"x","px":"y","st":1}"#).is_err());
         assert!(parse_line(r#"{"t":"chart","cx":0,"cy":0,"si":1,"n":32,"st":1}"#).is_err(), "no z");
         assert!(parse_line(r#"{"t":"chart","cx":0,"cy":0,"n":0}"#).is_err(), "no si");
+    }
+
+    #[test]
+    fn chart_takes_the_stops_of_ov_and_skips_the_other_kinds() {
+        let line = r#"{"t":"chart","cx":0,"cy":0,"si":1,"same":9,"v":1,"ov":[["s",512,-256,"Depot"],["e",0,0,3],["s",1,2,""]]}"#;
+        let ServerMsg::Chart(c) = parse_line(line).unwrap().msg else { panic!("not a chart") };
+        assert_eq!(c.part, ChartPart::Same { stamp: 9, visible: true });
+        assert_eq!(c.stops, [(2.0, -1.0, "Depot".to_owned()), (1.0 / 256.0, 2.0 / 256.0, String::new())]);
+        let ServerMsg::Chart(bare) = parse_line(r#"{"t":"chart","cx":0,"cy":0,"si":1,"n":0}"#).unwrap().msg else {
+            panic!("not a chart")
+        };
+        assert!(bare.stops.is_empty(), "no ov, no stops");
+    }
+
+    #[test]
+    fn tags_say_their_places_text_and_icon() {
+        let line = r#"{"t":"tags","si":2,"l":[[7,512,-768,"Iron",
+            "item","iron-plate"],[8,0,0,"","",""],[9,256,256,"bad","fluid"]]}"#;
+        let ServerMsg::Tags(tags) = parse_line(line).unwrap().msg else { panic!("not tags") };
+        assert_eq!(tags.surface, 2);
+        assert_eq!(
+            tags.list,
+            [
+                Tag { id: 7, x: 2.0, y: -3.0, text: "Iron".into(), icon: Some(("item".into(), "iron-plate".into())) },
+                Tag { id: 8, x: 0.0, y: 0.0, text: String::new(), icon: None },
+            ],
+            "a row too short is left out"
+        );
+        let ServerMsg::Tags(none) = parse_line(r#"{"t":"tags","si":1,"l":[]}"#).unwrap().msg else {
+            panic!("not tags")
+        };
+        assert!(none.list.is_empty());
+        assert!(parse_line(r#"{"t":"tags","l":[]}"#).is_err(), "no si");
     }
 
     #[test]

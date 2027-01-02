@@ -37,12 +37,14 @@ const FLIGHT: f64 = 1.0;
 /// The least seconds between two requests.
 const GAP: f64 = 0.2;
 
-/// A chunk held: the stamp of its picture, whether it is seen now and the slot it sits in.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// A chunk held: the stamp of its picture, whether it is seen now, the slot it sits in and the train stops the map
+/// view asked for (`(x, y)` in tiles, and the name).
+#[derive(Clone, Debug, PartialEq)]
 pub struct Entry {
     pub stamp: u64,
     pub visible: bool,
     pub slot: u32,
+    pub stops: Vec<(f64, f64, String)>,
 }
 
 /// The charts held for one surface, and which chunk each slot holds.
@@ -66,8 +68,9 @@ impl Charts {
     }
 
     /// Takes one answer. For a new picture: the slot to upload it to, and its pixels. A chart of another surface than the
-    /// one held clears the held charts first.
-    pub fn take(&mut self, chart: &Chart) -> Option<(u32, Pixels)> {
+    /// one held clears the held charts first. `stops` says the answer was asked for with the map view's layers: then its
+    /// stops replace the held ones (a picture or a `same` with the stamp held). Otherwise the held stops stay.
+    pub fn take(&mut self, chart: &Chart, stops: bool) -> Option<(u32, Pixels)> {
         if self.surface != Some(chart.surface) {
             self.clear();
             self.surface = Some(chart.surface);
@@ -83,6 +86,9 @@ impl Charts {
             ChartPart::Same { stamp, visible } => {
                 if let Some(entry) = self.entries.get_mut(&key).filter(|e| e.stamp == *stamp) {
                     entry.visible = *visible;
+                    if stops {
+                        entry.stops = chart.stops.clone();
+                    }
                 }
                 None
             }
@@ -91,14 +97,22 @@ impl Charts {
                     log::warn!("chart: the picture of chunk {},{} doesn't unpack", chart.cx, chart.cy);
                     return None;
                 };
-                let slot = match self.entries.get(&key) {
-                    Some(entry) => entry.slot,
-                    None => self.new_slot(key),
+                let (slot, held_stops) = match self.entries.get(&key) {
+                    Some(entry) => (entry.slot, entry.stops.clone()),
+                    None => (self.new_slot(key), Vec::new()),
                 };
-                self.entries.insert(key, Entry { stamp: *stamp, visible: *visible, slot });
+                let stops = if stops { chart.stops.clone() } else { held_stops };
+                self.entries.insert(key, Entry { stamp: *stamp, visible: *visible, slot, stops });
                 Some((slot, pixels))
             }
         }
+    }
+
+    /// The surface the held charts are of, None when there are none held.
+    // Read by the map's marks, which come in a later step.
+    #[allow(dead_code)]
+    pub fn surface(&self) -> Option<u32> {
+        self.surface
     }
 
     /// A slot for a chunk that has none: a free one, else the slot of the held chunk farthest from `key` (ties by the
@@ -138,8 +152,8 @@ impl Charts {
     }
 
     /// The request for the chunks `x1..=x2`, `y1..=y2`, cut as the bridge cuts it (see `cut`), with the stamps held
-    /// there, by `(cy, cx)`.
-    pub fn request(&self, x1: i32, y1: i32, x2: i32, y2: i32) -> Command {
+    /// there, by `(cy, cx)`. `layers` and `tags` are asked as the command has them.
+    pub fn request(&self, x1: i32, y1: i32, x2: i32, y2: i32, layers: &str, tags: bool) -> Command {
         let (cx1, cx2) = cut(x1, x2);
         let (cy1, cy2) = cut(y1, y2);
         let mut have: Vec<(i32, i32, u64)> = self
@@ -149,7 +163,7 @@ impl Charts {
             .map(|(k, e)| (k.0, k.1, e.stamp))
             .collect();
         have.sort_by_key(|&(cx, cy, _)| (cy, cx));
-        Command::Map { cx1, cy1, cx2, cy2, have }
+        Command::Map { cx1, cy1, cx2, cy2, have, layers: layers.to_owned(), tags }
     }
 }
 
@@ -326,11 +340,17 @@ mod tests {
     }
 
     fn picture(cx: i32, cy: i32, stamp: u64, visible: bool, packed: &str) -> Chart {
-        Chart { cx, cy, surface: 1, part: ChartPart::Picture { stamp, visible, packed: packed.to_owned() } }
+        Chart {
+            cx,
+            cy,
+            surface: 1,
+            part: ChartPart::Picture { stamp, visible, packed: packed.to_owned() },
+            stops: vec![],
+        }
     }
 
     fn chart(cx: i32, cy: i32, part: ChartPart) -> Chart {
-        Chart { cx, cy, surface: 1, part }
+        Chart { cx, cy, surface: 1, part, stops: vec![] }
     }
 
     #[test]
@@ -362,48 +382,83 @@ mod tests {
     #[test]
     fn take_gives_a_new_picture_its_slot_and_keeps_the_slot_for_a_changed_one() {
         let mut c = Charts::new();
-        let (slot, _) = c.take(&picture(3, 4, 10, true, &black())).expect("a new picture");
+        let (slot, _) = c.take(&picture(3, 4, 10, true, &black()), true).expect("a new picture");
         assert_eq!(slot, 0);
-        assert_eq!(c.get(3, 4), Some(&Entry { stamp: 10, visible: true, slot: 0 }));
-        let (again, _) = c.take(&picture(3, 4, 11, false, &black())).expect("a changed picture");
+        assert_eq!(c.get(3, 4), Some(&Entry { stamp: 10, visible: true, slot: 0, stops: Vec::new() }));
+        let (again, _) = c.take(&picture(3, 4, 11, false, &black()), true).expect("a changed picture");
         assert_eq!(again, 0, "the chunk keeps its slot");
-        assert_eq!(c.get(3, 4), Some(&Entry { stamp: 11, visible: false, slot: 0 }));
+        assert_eq!(c.get(3, 4), Some(&Entry { stamp: 11, visible: false, slot: 0, stops: Vec::new() }));
     }
 
     #[test]
     fn take_same_changes_only_visibility_and_only_with_the_stamp_held() {
         let mut c = Charts::new();
-        c.take(&picture(0, 0, 5, false, &black()));
-        assert!(c.take(&chart(0, 0, ChartPart::Same { stamp: 5, visible: true })).is_none());
-        assert_eq!(c.get(0, 0), Some(&Entry { stamp: 5, visible: true, slot: 0 }));
-        c.take(&chart(0, 0, ChartPart::Same { stamp: 6, visible: false }));
-        assert_eq!(c.get(0, 0), Some(&Entry { stamp: 5, visible: true, slot: 0 }), "another stamp changes nothing");
+        c.take(&picture(0, 0, 5, false, &black()), true);
+        assert!(c.take(&chart(0, 0, ChartPart::Same { stamp: 5, visible: true }), true).is_none());
+        assert_eq!(c.get(0, 0), Some(&Entry { stamp: 5, visible: true, slot: 0, stops: Vec::new() }));
+        c.take(&chart(0, 0, ChartPart::Same { stamp: 6, visible: false }), true);
+        assert_eq!(
+            c.get(0, 0),
+            Some(&Entry { stamp: 5, visible: true, slot: 0, stops: Vec::new() }),
+            "another stamp changes nothing"
+        );
     }
 
     #[test]
     fn take_uncharted_forgets_the_chunk_and_frees_its_slot() {
         let mut c = Charts::new();
-        c.take(&picture(0, 0, 1, true, &black()));
-        assert!(c.take(&chart(0, 0, ChartPart::Uncharted)).is_none());
+        c.take(&picture(0, 0, 1, true, &black()), true);
+        assert!(c.take(&chart(0, 0, ChartPart::Uncharted), true).is_none());
         assert!(c.get(0, 0).is_none());
-        let (slot, _) = c.take(&picture(7, 7, 1, true, &black())).unwrap();
+        let (slot, _) = c.take(&picture(7, 7, 1, true, &black()), true).unwrap();
         assert_eq!(slot, 0, "the freed slot is the first free one");
     }
 
     #[test]
     fn take_of_another_surface_clears_first() {
         let mut c = Charts::new();
-        c.take(&picture(0, 0, 1, true, &black()));
-        let other = Chart { cx: 1, cy: 1, surface: 2, part: ChartPart::Uncharted };
-        c.take(&other);
+        c.take(&picture(0, 0, 1, true, &black()), true);
+        let other = Chart { cx: 1, cy: 1, surface: 2, part: ChartPart::Uncharted, stops: vec![] };
+        c.take(&other, true);
         assert!(c.get(0, 0).is_none(), "the surface 1 charts are gone");
     }
 
     #[test]
     fn take_of_a_picture_that_doesnt_unpack_keeps_the_chunk_out() {
         let mut c = Charts::new();
-        assert!(c.take(&picture(0, 0, 1, true, "rubbish!")).is_none());
+        assert!(c.take(&picture(0, 0, 1, true, "rubbish!"), true).is_none());
         assert!(c.get(0, 0).is_none());
+    }
+
+    #[test]
+    fn stops_come_with_the_map_views_answers_and_stay_for_the_minimaps() {
+        let mut c = Charts::new();
+        assert_eq!(c.surface(), None);
+        let p = black();
+        let stops = |name: &str| vec![(1.5, -2.0, name.to_owned())];
+        c.take(&Chart { stops: stops("A"), ..picture(0, 0, 1, true, &p) }, true);
+        assert_eq!(c.surface(), Some(1));
+        assert_eq!(c.get(0, 0).map(|e| e.stops.clone()), Some(stops("A")));
+        // The minimap asked without the layers: its picture keeps the held stops.
+        c.take(&picture(0, 0, 2, true, &p), false);
+        assert_eq!(c.get(0, 0).map(|e| e.stops.clone()), Some(stops("A")));
+        // The map view's same answer (the stamp held) replaces them, and another stamp changes nothing.
+        c.take(&Chart { stops: stops("B"), ..chart(0, 0, ChartPart::Same { stamp: 2, visible: true }) }, true);
+        assert_eq!(c.get(0, 0).map(|e| e.stops.clone()), Some(stops("B")));
+        c.take(&Chart { stops: stops("C"), ..chart(0, 0, ChartPart::Same { stamp: 9, visible: true }) }, true);
+        assert_eq!(c.get(0, 0).map(|e| e.stops.clone()), Some(stops("B")));
+        // Uncharted forgets them with the chunk.
+        c.take(&chart(0, 0, ChartPart::Uncharted), true);
+        assert!(c.get(0, 0).is_none());
+    }
+
+    #[test]
+    fn request_asks_for_the_layers_and_the_tags_given() {
+        let c = Charts::new();
+        assert_eq!(
+            c.request(0, 0, 10, 2, "s", true),
+            Command::Map { cx1: 0, cy1: 0, cx2: 10, cy2: 2, have: vec![], layers: "s".into(), tags: true }
+        );
     }
 
     #[test]
@@ -412,12 +467,12 @@ mod tests {
         let p = black();
         for cy in 0..64 {
             for cx in 0..64 {
-                c.take(&picture(cx, cy, 1, true, &p));
+                c.take(&picture(cx, cy, 1, true, &p), true);
             }
         }
         // From (100, 0) the farthest held chunk is (0, 63).
         let old = c.get(0, 63).expect("held").slot;
-        let (slot, _) = c.take(&picture(100, 0, 2, true, &p)).expect("a new picture");
+        let (slot, _) = c.take(&picture(100, 0, 2, true, &p), true).expect("a new picture");
         assert_eq!(slot, old, "the slot is reused");
         assert!(c.get(0, 63).is_none(), "the farthest chunk is forgotten");
         assert_eq!(c.get(100, 0).map(|e| e.slot), Some(old));
@@ -427,22 +482,30 @@ mod tests {
     fn request_cuts_the_area_as_the_bridge_does_and_sends_the_stamps_held() {
         let mut c = Charts::new();
         let p = black();
-        c.take(&picture(40, 2, 40, true, &p));
-        c.take(&picture(36, 1, 36, true, &p));
-        c.take(&picture(90, 0, 9, true, &p));
+        c.take(&picture(40, 2, 40, true, &p), true);
+        c.take(&picture(36, 1, 36, true, &p), true);
+        c.take(&picture(90, 0, 9, true, &p), true);
         // x 0..=100 is centred on 50, so 35..=66; y 0..=2 is short enough to stay.
         assert_eq!(
-            c.request(0, 0, 100, 2),
-            Command::Map { cx1: 35, cy1: 0, cx2: 66, cy2: 2, have: vec![(36, 1, 36), (40, 2, 40)] }
+            c.request(0, 0, 100, 2, "", false),
+            Command::Map {
+                cx1: 35,
+                cy1: 0,
+                cx2: 66,
+                cy2: 2,
+                have: vec![(36, 1, 36), (40, 2, 40)],
+                layers: String::new(),
+                tags: false
+            }
         );
         assert_eq!(
-            c.request(0, 0, 10, 2),
-            Command::Map { cx1: 0, cy1: 0, cx2: 10, cy2: 2, have: vec![] },
+            c.request(0, 0, 10, 2, "", false),
+            Command::Map { cx1: 0, cy1: 0, cx2: 10, cy2: 2, have: vec![], layers: String::new(), tags: false },
             "a short request is not cut, and holds nothing in it"
         );
         assert_eq!(
-            c.request(0, 0, 0, 100),
-            Command::Map { cx1: 0, cy1: 35, cx2: 0, cy2: 66, have: vec![] },
+            c.request(0, 0, 0, 100, "", false),
+            Command::Map { cx1: 0, cy1: 35, cx2: 0, cy2: 66, have: vec![], layers: String::new(), tags: false },
             "the cut is on each axis"
         );
     }

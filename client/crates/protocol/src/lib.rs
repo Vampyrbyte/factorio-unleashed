@@ -121,12 +121,16 @@ pub enum Command {
     },
     /// Ask for the game's own chart of the chunks `cx1..=cx2`, `cy1..=cy2` (`map`, at `res` 1). `have` holds the
     /// stamps of the charts the client holds, `(cx, cy, stamp)`; the bridge answers `same` for an unchanged one.
+    /// `layers` are the kinds of map view rows wanted (`lay`, e.g. "s" for train stops; empty for none), and
+    /// `tags` asks for the surface's tags after the charts (`tags` 1).
     Map {
         cx1: i32,
         cy1: i32,
         cx2: i32,
         cy2: i32,
         have: Vec<(i32, i32, u64)>,
+        layers: String,
+        tags: bool,
     },
     /// Ask the bridge to read these belt lanes again (`bre`), when a drift check disagrees.
     /// Not resent after a new session: the lanes it names belong to the old one.
@@ -1561,10 +1565,16 @@ fn command_json(c: &Command) -> Vec<Value> {
             m
         }
         Command::Repair { target: None, .. } => json!({"t": "repair"}),
-        Command::Map { cx1, cy1, cx2, cy2, have } => {
+        Command::Map { cx1, cy1, cx2, cy2, have, layers, tags } => {
             let mut m = json!({"t": "map", "cx1": cx1, "cy1": cy1, "cx2": cx2, "cy2": cy2, "res": 1});
             if !have.is_empty() {
                 m["h"] = json!(have.iter().map(|&(cx, cy, stamp)| json!([cx, cy, stamp])).collect::<Vec<_>>());
+            }
+            if !layers.is_empty() {
+                m["lay"] = json!(layers);
+            }
+            if *tags {
+                m["tags"] = json!(1);
             }
             m
         }
@@ -1980,13 +1990,33 @@ mod tests {
 
     #[test]
     fn map_asks_for_chunks_with_the_stamps_held() {
-        let ask = Command::Map { cx1: -2, cy1: 0, cx2: 3, cy2: 1, have: vec![(1, 0, 77)] };
+        let ask = Command::Map {
+            cx1: -2,
+            cy1: 0,
+            cx2: 3,
+            cy2: 1,
+            have: vec![(1, 0, 77)],
+            layers: String::new(),
+            tags: false,
+        };
         assert_eq!(
             command_json(&ask),
             [json!({"t": "map", "cx1": -2, "cy1": 0, "cx2": 3, "cy2": 1, "res": 1, "h": [[1, 0, 77]]})]
         );
-        let bare = Command::Map { cx1: 0, cy1: 0, cx2: 0, cy2: 0, have: vec![] };
+        let bare = Command::Map { cx1: 0, cy1: 0, cx2: 0, cy2: 0, have: vec![], layers: String::new(), tags: false };
         assert!(command_json(&bare)[0].get("h").is_none(), "h is left out when empty");
+    }
+
+    #[test]
+    fn map_says_its_layers_and_asks_for_tags_when_wanted() {
+        let asks = Command::Map { cx1: 0, cy1: 0, cx2: 0, cy2: 0, have: vec![], layers: "s".into(), tags: true };
+        let m = &command_json(&asks)[0];
+        assert_eq!(m["lay"], "s");
+        assert_eq!(m["tags"], 1);
+        let plain = Command::Map { cx1: 0, cy1: 0, cx2: 0, cy2: 0, have: vec![], layers: String::new(), tags: false };
+        let m = &command_json(&plain)[0];
+        assert!(m.get("lay").is_none(), "lay is left out when empty");
+        assert!(m.get("tags").is_none(), "tags is left out when false");
     }
 
     #[test]

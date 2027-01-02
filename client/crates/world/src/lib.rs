@@ -821,6 +821,7 @@ impl World {
             | ServerMsg::BlueprintString(_)
             | ServerMsg::PlannerInfo(_)
             | ServerMsg::Chart(_)
+            | ServerMsg::Tags(_)
             | ServerMsg::Other(_) => {}
         }
     }
