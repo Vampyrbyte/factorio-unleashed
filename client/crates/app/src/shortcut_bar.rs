@@ -12,6 +12,7 @@ use unleashed_render::UiQuad;
 
 use crate::equipment;
 use crate::game::Game;
+use crate::keybinds::Mods;
 use crate::quickbar;
 use crate::ui::Ui;
 
@@ -128,6 +129,13 @@ pub struct Now {
     pub redo: bool,
     pub roboport: Option<bool>,
     pub movement: Option<bool>,
+}
+
+/// Whether a press of `button` with `mods` on a button in `state` does the button's action: the left button, with no
+/// Ctrl or Alt (Shift is as none), on a button that can be used. Any other press does nothing, and nothing behind the
+/// bar is clicked either way.
+pub fn click(button: quickbar::Button, mods: Mods, state: State) -> bool {
+    button == quickbar::Button::Left && !mods.control && !mods.alt && state != State::Off
 }
 
 /// The state of a button of `act`, given the game's `now`.
@@ -375,6 +383,19 @@ mod tests {
         let l = beside(3, 2).expect("room");
         let bar = l.bar();
         assert_eq!(l.hit((bar[0] + 50.0, bar[1] + 50.0)), Some(Hit::Bar), "no button under the second column's row 2");
+    }
+
+    #[test]
+    fn only_a_left_click_without_ctrl_or_alt_on_a_usable_button_acts() {
+        let left = quickbar::Button::Left;
+        let shift = Mods { shift: true, ..Mods::default() };
+        assert!(click(left, Mods::default(), State::Ready));
+        assert!(click(left, shift, State::On), "Shift + left click is as a left click");
+        assert!(!click(left, Mods::default(), State::Off), "a button that is off does nothing");
+        assert!(!click(quickbar::Button::Right, Mods::default(), State::Ready));
+        assert!(!click(quickbar::Button::Middle, Mods::default(), State::Ready));
+        assert!(!click(left, Mods { control: true, ..Mods::default() }, State::Ready));
+        assert!(!click(left, Mods { alt: true, ..Mods::default() }, State::Ready));
     }
 
     #[test]

@@ -113,6 +113,13 @@ pub enum Subject {
     Text(String),
     /// A title and nothing else: a fluid, an empty module slot, the change-recipe button, a recipe without its data.
     Title(String),
+    /// A shortcut button: its name, the first key the user's keybinds have for it (None when the client doesn't know
+    /// its control), and the item it gives (for its description).
+    Shortcut {
+        name: String,
+        key: Option<String>,
+        item: Option<String>,
+    },
 }
 
 /// A box to show: what it is about, and where it hangs. `anchor` is a rectangle in window pixels (a slot's, or a
@@ -150,6 +157,22 @@ pub fn item_tip(
     }
     if let Some(n) = stack_sizes.get(name) {
         parts.push(Part::Pair { label: words.ui("description", "stack-size").to_string(), value: n.to_string() });
+    }
+    Tip { parts }
+}
+
+/// The box of a shortcut button: its name from the interface's words, with the key in brackets when there is one ("Copy
+/// (Control + C)"), then the description of its item when it has one.
+pub fn shortcut_tip(name: &str, key: Option<&str>, item: Option<&str>, words: &Words) -> Tip {
+    let label = words.shortcut(name);
+    let title = match key {
+        Some(key) => format!("{label} ({key})"),
+        None => label.to_string(),
+    };
+    let mut parts = vec![Part::Title(title, None)];
+    let description = item.and_then(|item| words.items.get(item)).map_or("", |word| word.description.as_str());
+    if !description.is_empty() {
+        parts.push(Part::Text(description.to_string()));
     }
     Tip { parts }
 }
@@ -677,6 +700,9 @@ fn tips_for(
         Subject::Group(group) => vec![group_tip(group, words)],
         Subject::Text(text) => vec![Tip { parts: vec![Part::Name(text.clone())] }],
         Subject::Title(text) => vec![Tip { parts: vec![Part::Title(text.clone(), None)] }],
+        Subject::Shortcut { name, key, item } => {
+            vec![shortcut_tip(name, key.as_deref(), item.as_deref(), words)]
+        }
         // A recipe the world doesn't list (a machine's, say) has no ingredients to show: its name alone.
         Subject::Recipe(name) => {
             let Some(recipe) = recipes.iter().find(|r| &r.name == name) else {
@@ -1383,5 +1409,25 @@ mod tests {
         assert_eq!(unknown.parts[0], Part::Title("plate".into(), None), "a quality the game doesn't know is not named");
         let normal = item_tip(&ItemId::normal("plate"), &words, &HashMap::new(), &qualities);
         assert_eq!(normal.parts[0], Part::Title("plate".into(), None), "a normal item's title is unchanged");
+    }
+
+    #[test]
+    fn a_shortcut_box_has_its_key_and_its_items_description() {
+        let mut words = Words::default();
+        let word = |name: &str, description: &str| unleashed_assets::words::Word {
+            name: name.to_string(),
+            description: description.to_string(),
+        };
+        words.shortcuts.insert("copy".to_string(), word("Copy", ""));
+        words.items.insert("copy-paste-tool".to_string(), word("Copy", "Save an area."));
+        let keyed = shortcut_tip("copy", Some("Control + C"), Some("copy-paste-tool"), &words);
+        assert_eq!(
+            keyed.parts,
+            vec![Part::Title("Copy (Control + C)".to_string(), None), Part::Text("Save an area.".to_string())]
+        );
+        let bare = shortcut_tip("copy", None, Some("copy-paste-tool"), &words);
+        assert_eq!(bare.parts[0], Part::Title("Copy".to_string(), None), "no key: the name alone");
+        let no_item = shortcut_tip("copy", None, None, &words);
+        assert_eq!(no_item.parts, vec![Part::Title("Copy".to_string(), None)], "no item: no description");
     }
 }

@@ -437,6 +437,17 @@ pub enum Command {
         unit: u64,
         on: bool,
     },
+    /// Switch the character's personal roboport (`movement` false, `allow_dispatching_robots`) or its movement bonus
+    /// equipment (`movement` true, the grid's `inhibit_movement_bonus`) on or off (`eq_toggle`, kind `char`).
+    EquipSwitch {
+        movement: bool,
+        on: bool,
+    },
+    /// A new, empty blueprint book of `item` into the library stack (`bk_new`), answered with `bp_ok` for -1.
+    BookNew {
+        q: u32,
+        item: String,
+    },
     /// Alt mode switched on (`on`) or off, for the chests' and machines' contents (`altc`). `g` counts the turnings
     /// on, from 1; the bridge sends it back with each answer. An on is sent again after each welcome, as `Subscribe`.
     AltContents {
@@ -1092,6 +1103,8 @@ impl Session {
             | Command::EquipPut { .. }
             | Command::EquipTake { .. }
             | Command::EquipToggle { .. }
+            | Command::EquipSwitch { .. }
+            | Command::BookNew { .. }
             | Command::Copy { .. }
             | Command::Paste { .. }
             | Command::Decon { .. }
@@ -1803,6 +1816,11 @@ fn command_json(c: &Command) -> Vec<Value> {
         Command::EquipToggle { unit, on } => {
             json!({"t": "eq_toggle", "kind": "veh", "u": unit, "what": "logistics", "on": u8::from(*on)})
         }
+        Command::EquipSwitch { movement, on } => {
+            let what = if *movement { "movement" } else { "roboport" };
+            json!({"t": "eq_toggle", "kind": "char", "what": what, "on": u8::from(*on)})
+        }
+        Command::BookNew { q, item } => json!({"t": "bk_new", "q": q, "item": item}),
         Command::SetTargets { unit, list, ignore } => {
             let mut m = json!({"t": "set_targets", "u": unit});
             if let Some(list) = list {
@@ -2975,6 +2993,16 @@ mod tests {
         assert_eq!(book(page), json!({"t": "bk_page", "i": 2, "d": -1}), "without q it is answered as bp_look");
         let with_q = Command::BookPage { q: Some(9), slot: 2, path: vec![1], step: 1 };
         assert_eq!(book(with_q), json!({"t": "bk_page", "i": 2, "d": 1, "q": 9, "pt": [1]}));
+    }
+
+    #[test]
+    fn book_new_and_the_character_switches_say_what_they_do() {
+        let new = Command::BookNew { q: 4, item: "blueprint-book".to_string() };
+        assert_eq!(book(new), json!({"t": "bk_new", "q": 4, "item": "blueprint-book"}));
+        let roboport = Command::EquipSwitch { movement: false, on: true };
+        assert_eq!(book(roboport), json!({"t": "eq_toggle", "kind": "char", "what": "roboport", "on": 1}));
+        let movement = Command::EquipSwitch { movement: true, on: false };
+        assert_eq!(book(movement), json!({"t": "eq_toggle", "kind": "char", "what": "movement", "on": 0}));
     }
 
     #[test]

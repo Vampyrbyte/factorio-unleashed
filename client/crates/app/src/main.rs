@@ -76,7 +76,7 @@ use glam::DVec2;
 use planner_window::Outcome as PlannerOutcome;
 use unleashed_assets::DeathWords;
 use unleashed_assets::building::PlannerKind;
-use unleashed_assets::shortcuts::Shortcut;
+use unleashed_assets::shortcuts::{Shortcut, ShortcutAct};
 use unleashed_protocol::MapSide;
 use unleashed_protocol::{
     Amount, BlueprintIcon, BlueprintOk, BookTake, Command, Filter, Grid, ItemId, QualityInfo, Role, Target,
@@ -118,6 +118,7 @@ Usage: unleashed [options]
 
   --list-outputs            List monitors (Wayland outputs) and exit
   --fullscreen[=OUTPUT]     Start fullscreen, on OUTPUT (a name from --list-outputs) or the current one
+  --window-size WxH         The window's size at the start, in pixels
   --present-mode MODE       fifo (vsync, default) | mailbox (low latency) | immediate (tearing) | fifo-relaxed
   --frame-latency N         Frames the GPU may queue ahead of the display (default 2)
   --zoom Z                  Start at zoom Z (1 = Factorio's default, 32 pixels per tile)
@@ -153,6 +154,8 @@ struct Options {
     list_outputs: bool,
     /// `Some(None)`: fullscreen on the current output; `Some(Some(name))`: on that output.
     fullscreen: Option<Option<String>>,
+    /// `--window-size`: the window's first inner size in pixels (fullscreen wins over it).
+    window_size: Option<(u32, u32)>,
     present_mode: PresentMode,
     frame_latency: u32,
     auto_pan_px: f64,
@@ -193,6 +196,7 @@ fn parse_args() -> Result<Options> {
     let mut opts = Options {
         list_outputs: false,
         fullscreen: None,
+        window_size: None,
         present_mode: PresentMode::Fifo,
         frame_latency: 2,
         auto_pan_px: 0.0,
@@ -227,6 +231,15 @@ fn parse_args() -> Result<Options> {
             "--list-outputs" => opts.list_outputs = true,
             "--fullscreen" => opts.fullscreen = Some(None),
             s if s.starts_with("--fullscreen=") => opts.fullscreen = Some(Some(s["--fullscreen=".len()..].to_string())),
+            "--window-size" => {
+                let Some(v) = args.next() else { bail!("--window-size needs WxH") };
+                let Some((w, h)) = v.split_once('x') else { bail!("--window-size needs WxH, got {v:?}") };
+                let (w, h): (u32, u32) = (w.parse()?, h.parse()?);
+                if w == 0 || h == 0 {
+                    bail!("--window-size needs both numbers over 0, got {v:?}");
+                }
+                opts.window_size = Some((w, h));
+            }
             "--present-mode" => {
                 let Some(v) = args.next() else { bail!("--present-mode needs a value") };
                 opts.present_mode = parse_present_mode(&v)?;
@@ -436,6 +449,8 @@ struct App {
     shortcuts: Vec<Shortcut>,
     /// Whether `shortcuts` has been made.
     shortcuts_made: bool,
+    /// The request number of a new book the shortcut bar asked for (`bk_new`), until its answer comes.
+    book_new_q: Option<u32>,
     /// The running game's folder (the log's), where the player's `player-data.json` is; None when there is none.
     game_dir: Option<PathBuf>,
     /// The character window (E): whether it is open, and what it was last drawn from.
@@ -784,6 +799,7 @@ impl App {
             shortcut_bar: shortcut_bar::Bar::default(),
             shortcuts: Vec::new(),
             shortcuts_made: false,
+            book_new_q: None,
             game_dir: None,
             inventory: inventory::Window::default(),
             chest: chest::Window::default(),
@@ -887,6 +903,9 @@ impl App {
         }
 
         let mut attrs = Window::default_attributes().with_title("Factorio Unleashed");
+        if let Some((w, h)) = self.opts.window_size {
+            attrs = attrs.with_inner_size(winit::dpi::PhysicalSize::new(w, h));
+        }
         if let Some(output) = &self.opts.fullscreen {
             let monitor = match output {
                 Some(name) => match Self::find_output(event_loop, name) {
@@ -1082,6 +1101,7 @@ impl App {
                 self.set_script_modifiers();
             }
             Step::Quickbar(slot) => self.script_quickbar(slot),
+            Step::Shortcut(name) => self.script_shortcut(&name),
             Step::Inventory(slot) => self.script_window(Role::Main, slot),
             Step::Trash(slot) => self.script_window(Role::Trash, slot),
             Step::Chest(slot) => self.script_chest(slot),
@@ -2177,6 +2197,23 @@ impl App {
         self.tip_logged = subject;
     }
 
+    /// Puts the script's mouse over the shortcut button `name`, at its centre. Logs an error, and the mouse stays, when
+    /// the bar isn't shown or has no such button.
+    fn script_shortcut(&mut self, name: &str) {
+        let Some(layout) = self.shortcut_layout() else {
+            log::info!("script: error: the shortcut bar isn't shown, so {name} isn't under the mouse");
+            return;
+        };
+        let Some(n) = self.shortcuts.iter().position(|sc| sc.name == name) else {
+            log::info!("script: error: there is no shortcut {name} on the shortcut bar");
+            return;
+        };
+        let [x, y, w, h] = layout.button(n);
+        self.script_mouse = None;
+        self.cursor = DVec2::new(x + w / 2.0, y + h / 2.0);
+        self.cursor_inside = true;
+    }
+
     /// Puts the script's mouse over slot `slot` (1 to 10) of the quickbar's top row, at the slot's centre, as a
     /// player's mouse would be. The mouse stays there until a `mouse` step. Does nothing before the window exists.
     fn script_quickbar(&mut self, slot: u32) {
@@ -2253,9 +2290,14 @@ impl App {
             return;
         }
         let its_key = self.keybinds.bindings(Control::ShowInfo).iter().any(|b| is_bound_input(b.input, input));
-        if self.alt_key.step(its_key, pressed)
-            && let Some(game) = self.game.as_mut()
-        {
+        if self.alt_key.step(its_key, pressed) {
+            self.switch_alt_mode();
+        }
+    }
+
+    /// Switches Alt mode, logged. The show-info key and the Alt mode button both do this.
+    fn switch_alt_mode(&mut self) {
+        if let Some(game) = self.game.as_mut() {
             let on = !game.alt_mode;
             game.set_alt_mode(on);
             log::info!("alt mode {}", if on { "on" } else { "off" });
@@ -2377,7 +2419,7 @@ impl App {
             }
         }
         if !spectate && kb.held(Control::PickItems, input) {
-            c.pick = pressed && !c.map;
+            c.pick = pressed && !c.map && pick_press(kb, input, mods);
         }
         // Letting go of a fast transfer's input ends the drag.
         if !pressed && (kb.held(Control::FastTransfer, input) || kb.held(Control::FastSplit, input)) {
@@ -2462,6 +2504,7 @@ impl App {
         }
         if !spectate && !self.controls.map {
             self.hand_keys(input, mods);
+            self.equip_keys(input, mods);
         }
         for (control, steps) in [(Control::ZoomIn, 1.0), (Control::ZoomOut, -1.0)] {
             if self.keybinds.pressed(control, input, mods)
@@ -2563,6 +2606,173 @@ impl App {
         }
     }
 
+    /// Takes an area tool into the hand, as its key does: the hand's item goes away first (its command is sent), and
+    /// the hand's wait ends. Used by the tool keys and the tool's button.
+    fn take_area_tool(game: &mut Game, tool: Tool) {
+        if let Some(cmd) = game.area.take(tool) {
+            Self::send_area(game, cmd);
+        }
+        game.hand.clear();
+        game.cancel_hand_wait();
+    }
+
+    /// Takes the copy into the hand, as the paste key does (nothing without a copy). Used by the key and the button.
+    fn take_copy(game: &mut Game) {
+        let (taken, command) = game.area.take_clip();
+        if let Some(cmd) = command {
+            Self::send_area(game, cmd);
+        }
+        if taken {
+            game.hand.clear();
+            game.cancel_hand_wait();
+        }
+    }
+
+    /// Undoes or redoes as Ctrl+Z or Ctrl+Y does, and splits a build press that is held. Used by the keys and the
+    /// buttons.
+    fn undo_or_redo(game: &mut Game, controls: &mut Controls, undo: bool) {
+        if undo {
+            game.undo();
+        } else {
+            game.redo();
+        }
+        controls.split_build_press();
+    }
+
+    /// Switches the character's roboport (`movement` false) or movement bonus equipment on or off, sent with the
+    /// opposite of what the bridge last said (`character_grid`). Its look changes only when the bridge's `eq` comes.
+    /// Nothing is sent without the piece.
+    fn equip_switch(&mut self, movement: bool) {
+        let Some(game) = self.game.as_ref() else { return };
+        let now = shortcut_bar::now(game);
+        let (what, current) = if movement { ("movement", now.movement) } else { ("roboport", now.roboport) };
+        let Some(on) = current else { return };
+        log::info!("equipment: {what} switched {}", if on { "off" } else { "on" });
+        game.send(Command::EquipSwitch { movement, on: !on });
+    }
+
+    /// The equipment switches' keys (Alt + F and Alt + E, by the keybinds), after the hand's keys.
+    fn equip_keys(&mut self, input: Input, mods: Mods) {
+        if self.keybinds.pressed(Control::TogglePersonalRoboport, input, mods) {
+            self.equip_switch(false);
+        }
+        if self.keybinds.pressed(Control::ToggleMovementBonus, input, mods) {
+            self.equip_switch(true);
+        }
+    }
+
+    /// Does what a shortcut button's action does, as its key does (see `hand_keys`). A press that the hand changes is
+    /// logged and forgets the count of a fast transfer, as the keys' presses do.
+    fn shortcut_act(&mut self, act: &ShortcutAct) {
+        let before = self.game.as_ref().map(|g| g.hand.clone());
+        match act {
+            ShortcutAct::AltMode => self.switch_alt_mode(),
+            ShortcutAct::ImportString => {
+                self.open_import();
+            }
+            ShortcutAct::Book(item) => self.book_new(item),
+            ShortcutAct::Roboport => self.equip_switch(false),
+            ShortcutAct::Movement => self.equip_switch(true),
+            _ => {
+                if let Some(game) = self.game.as_mut() {
+                    match act {
+                        ShortcutAct::Undo => Self::undo_or_redo(game, &mut self.controls, true),
+                        ShortcutAct::Redo => Self::undo_or_redo(game, &mut self.controls, false),
+                        ShortcutAct::Paste => Self::take_copy(game),
+                        ShortcutAct::Copy => Self::take_area_tool(game, Tool::Copy),
+                        ShortcutAct::Cut => Self::take_area_tool(game, Tool::Cut),
+                        ShortcutAct::Blueprint => Self::take_area_tool(game, Tool::Blueprint),
+                        ShortcutAct::Deconstruct => Self::take_area_tool(game, Tool::Deconstruct),
+                        ShortcutAct::Upgrade => Self::take_area_tool(game, Tool::Upgrade),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        if let (Some(before), Some(game)) = (before, self.game.as_mut()) {
+            if before.item != game.hand.item {
+                game.forget_hand_left();
+            }
+            if let Some(line) = hand_line(&before, &game.hand, &game.world.main_slots) {
+                log::info!("{line}");
+            }
+        }
+    }
+
+    /// A press on the shortcut bar's button `n` (in the bar's order). A mouse press is logged first, with "is off" for a
+    /// button that can't be used; the button's action is done when `shortcut_bar::click` says so.
+    fn shortcut_press(&mut self, n: usize, input: Input, button: quickbar::Button, mods: Mods) {
+        let Some(sc) = self.shortcuts.get(n).cloned() else { return };
+        let Some(game) = self.game.as_ref() else { return };
+        let state = shortcut_bar::state(&sc.act, &shortcut_bar::now(game));
+        if matches!(input, Input::Mouse(_)) {
+            let off = if state == shortcut_bar::State::Off { " is off" } else { "" };
+            log::info!("shortcut: {}{off}", sc.name);
+        }
+        if shortcut_bar::click(button, mods, state) {
+            self.shortcut_act(&sc.act);
+        }
+    }
+
+    /// Holds a new, empty blueprint book of `item` in the hand, as `library_take` holds a library stack for a record:
+    /// what the hand held goes home, and the library stack is held for a copy of a record. The answer is kept in
+    /// `book_new_q` (see `blueprint_answer`).
+    fn book_new(&mut self, item: &str) {
+        self.hand_home();
+        let put = self.game.as_mut().and_then(|g| g.area.begin_record());
+        if let Some(put) = put {
+            self.blueprint_send(put);
+        }
+        let q = self.next_request();
+        self.book_new_q = Some(q);
+        self.blueprint_send(Command::BookNew { q, item: item.to_string() });
+    }
+
+    /// Whether the quickbar and the shortcut bar are shown: the character plays and lives (not in --spectate), and the
+    /// interface's styles are read.
+    fn bar_shown(&self) -> bool {
+        self.game.as_ref().is_some_and(|game| {
+            !self.opts.spectate && game.playing && game.world.dead.is_none() && game.gui_db().is_some()
+        })
+    }
+
+    /// The shortcut bar's layout now, beside the quickbar: None when it isn't shown (see `bar_shown`), or when there is
+    /// no room for it in the window.
+    fn shortcut_layout(&self) -> Option<shortcut_bar::Layout> {
+        if !self.bar_shown() {
+            return None;
+        }
+        let renderer = self.renderer.as_ref()?;
+        let window = self.window.as_ref()?;
+        let (size, scale) = (renderer.size(), window.scale_factor());
+        let rows = self.opts.quickbar_rows;
+        let bar = quickbar_layout(size, scale, rows, self.shortcuts.len()).bar();
+        shortcut_bar::Layout::new(bar, size, scale, rows, self.shortcuts.len())
+    }
+
+    /// The shortcut bar's hit at the last cursor point, while the bar is shown.
+    fn shortcut_point(&self) -> Option<shortcut_bar::Hit> {
+        self.shortcut_layout()?.hit((self.cursor.x, self.cursor.y))
+    }
+
+    /// The box of the shortcut button `n`: its name, with the first key the user's keybinds have for its control (when
+    /// the client has that control), and the description of its item.
+    fn shortcut_target(&self, n: usize, game: &Game) -> Option<tooltip::Target> {
+        let sc = self.shortcuts.get(n)?;
+        let words = game.words()?;
+        let key = sc
+            .control
+            .as_deref()
+            .and_then(Control::from_name)
+            .and_then(|c| self.keybinds.bindings(c).first())
+            .map(|b| keybinds::describe_for(b, words));
+        Some(tooltip::Target {
+            subject: tooltip::Subject::Shortcut { name: sc.name.clone(), key, item: sc.item.clone() },
+            anchor: self.shortcut_layout()?.button(n),
+            shift: 0.0,
+        })
+    }
+
     /// The hand's keys: quickbar, clear or pipette, flip, and rotate (the hand's item when it holds
     /// one, else the hovered entity). Logs a line when the hand's item or its flip changes.
     fn hand_keys(&mut self, input: Input, mods: Mods) {
@@ -2594,22 +2804,11 @@ impl App {
             (Control::Upgrade, Tool::Upgrade),
         ] {
             if kb.pressed(control, input, mods) {
-                if let Some(cmd) = game.area.take(tool) {
-                    Self::send_area(game, cmd);
-                }
-                game.hand.clear();
-                game.cancel_hand_wait();
+                Self::take_area_tool(game, tool);
             }
         }
         if kb.pressed(Control::Paste, input, mods) {
-            let (taken, command) = game.area.take_clip();
-            if let Some(cmd) = command {
-                Self::send_area(game, cmd);
-            }
-            if taken {
-                game.hand.clear();
-                game.cancel_hand_wait();
-            }
+            Self::take_copy(game);
         }
         let (clear, pipette) =
             (kb.pressed(Control::ClearCursor, input, mods), kb.pressed(Control::Pipette, input, mods));
@@ -2685,12 +2884,10 @@ impl App {
             }
         }
         if kb.pressed(Control::Undo, input, mods) {
-            game.undo();
-            self.controls.split_build_press();
+            Self::undo_or_redo(game, &mut self.controls, true);
         }
         if kb.pressed(Control::Redo, input, mods) {
-            game.redo();
-            self.controls.split_build_press();
+            Self::undo_or_redo(game, &mut self.controls, false);
         }
         if kb.pressed(Control::NextWeapon, input, mods) {
             game.next_weapon();
@@ -3622,6 +3819,8 @@ impl App {
 enum GateHit {
     Bar(quickbar::Hit),
     Queue(usize),
+    /// A shortcut button, or the shortcut bar's frame.
+    Shortcut(shortcut_bar::Hit),
 }
 
 /// What an input does in the equipment window, decided before anything changes (see `App::equipment_work`).
@@ -3689,6 +3888,12 @@ fn shortcut_list(gui: &unleashed_assets::gui::GuiDb, game_dir: Option<&Path>) ->
     let order = if own { "in the player's own order" } else { "in the default order" };
     log::info!("shortcut bar: {} buttons, {order}", list.len());
     list
+}
+
+/// Whether a press of `input` with `mods` starts a pick-up (the pick-up key is held while pressed). Alt + F is the
+/// personal roboport's switch, which is not a pick-up.
+fn pick_press(kb: &Keybinds, input: Input, mods: Mods) -> bool {
+    !kb.pressed(Control::TogglePersonalRoboport, input, mods)
 }
 
 /// The interface's button for a mouse button: the left, right and middle ones, and any other as `Other`.
@@ -4154,6 +4359,9 @@ impl App {
                 anchor: self.queue_layout()?.slot(n),
                 shift: tooltip::SLOT_SHIFT * scale,
             });
+        }
+        if let Some(shortcut_bar::Hit::Button(n)) = self.shortcut_point() {
+            return self.shortcut_target(n, game);
         }
         let quickbar::Hit::Slot { row, col } = self.bar_point()? else { return None };
         let index = quickbar::slot_index(&game.world.quickbar_pages, row, col);
@@ -4787,6 +4995,17 @@ impl App {
     /// One answer to a save, copy, deletion or new contents. A new blueprint that a drag filled opens its window; else
     /// the open window takes it, and with no window a refused copy of the hand's library stack is given up.
     fn blueprint_answer(&mut self, ok: BlueprintOk) {
+        // The new book's answer comes first (see `book_new`): a refused one leaves the library stack as it was, and its
+        // clip for the hand may come before or after this.
+        if self.book_new_q == Some(ok.q) {
+            self.book_new_q = None;
+            if ok.refused
+                && let Some(game) = self.game.as_mut()
+            {
+                game.area.library_kept();
+            }
+            return;
+        }
         // The import's answer is its own, whichever window is open (see `import_answer`).
         if string_window::take_import_answer(&mut self.import_ask, ok.q) {
             self.import_answer(ok);
@@ -5864,21 +6083,24 @@ impl App {
     /// Opens the import window for a script (`{"string": "open-import"}`). It stands by itself, over any window that is
     /// open. Logs an error, and opens nothing, while the interface isn't ready.
     fn script_open_import(&mut self) {
-        let Some((size, ui_scale)) = self.screen_scale() else {
+        if !self.open_import() {
             log::info!("script: error: the interface isn't ready, so no import window opens");
-            return;
-        };
+        }
+    }
+
+    /// Opens the import window, over any window that is open (the script's and the shortcut bar's button). False, and
+    /// nothing opens, while the interface isn't ready.
+    fn open_import(&mut self) -> bool {
+        let Some((size, ui_scale)) = self.screen_scale() else { return false };
         let scale = string_window::window_place(size, ui_scale).1;
         let font = self.game.as_ref().and_then(|g| g.gui_db()).and_then(string_window::text_font);
-        let (Some(ui), Some(font)) = (self.ui.as_mut(), font) else {
-            log::info!("script: error: the interface isn't ready, so no import window opens");
-            return;
-        };
+        let (Some(ui), Some(font)) = (self.ui.as_mut(), font) else { return false };
         let open = string_window::Open::new(string_window::Kind::Import, String::new(), scale, |c| {
             string_window::char_width(ui, font, scale, c)
         });
         log::info!("string: opened import");
         self.string = Some(open);
+        true
     }
 
     /// Puts the script's mouse over a part of the open string window (see `input_script::StringSpot`), or opens the import
@@ -7435,19 +7657,20 @@ impl App {
         if let Some(n) = self.queue_point() {
             return Some(GateHit::Queue(n));
         }
+        if let Some(hit) = self.shortcut_point() {
+            return Some(GateHit::Shortcut(hit));
+        }
         self.bar_point().map(GateHit::Bar)
     }
 
     /// The quickbar's hit at the last cursor point, while the bar is shown: the character plays and lives (not in
     /// --spectate), and the interface's styles are read.
     fn bar_point(&self) -> Option<quickbar::Hit> {
-        let game = self.game.as_ref()?;
-        let renderer = self.renderer.as_ref()?;
-        let window = self.window.as_ref()?;
-        let shown = !self.opts.spectate && game.playing && game.world.dead.is_none() && game.gui_db().is_some();
-        if !shown {
+        if !self.bar_shown() {
             return None;
         }
+        let renderer = self.renderer.as_ref()?;
+        let window = self.window.as_ref()?;
         let layout =
             quickbar_layout(renderer.size(), window.scale_factor(), self.opts.quickbar_rows, self.shortcuts.len());
         layout.hit((self.cursor.x, self.cursor.y))
@@ -7551,6 +7774,13 @@ impl App {
             return true;
         }
         let mods = self.mods();
+        // The shortcut bar's frame takes its presses too, and does nothing with them.
+        if let GateHit::Shortcut(hit) = hit {
+            if let shortcut_bar::Hit::Button(n) = hit {
+                self.shortcut_press(n, input, button, mods);
+            }
+            return true;
+        }
         let modified = mods.shift || mods.control || mods.alt;
         if let Some((slot, item, count)) = self.bar_slot()
             && let Some(game) = self.game.as_mut()
@@ -7695,6 +7925,7 @@ fn tip_name(subject: Option<&tooltip::Subject>) -> String {
         Some(tooltip::Subject::Recipe(name)) => format!("recipe {name}"),
         Some(tooltip::Subject::Group(name)) => format!("group {name}"),
         Some(tooltip::Subject::Request { item, .. }) => format!("request {item}"),
+        Some(tooltip::Subject::Shortcut { name, .. }) => format!("shortcut {name}"),
         Some(tooltip::Subject::Text(text)) => format!("text {text}"),
         Some(tooltip::Subject::Title(text)) => format!("title {text}"),
         None => "none".to_string(),
@@ -8289,5 +8520,14 @@ mod tests {
         assert_eq!(hand_line(&plain, &plain, &[]), None);
         let turned = Hand { dir: 4, ..plain.clone() };
         assert_eq!(hand_line(&plain, &turned, &[]), None, "a turn isn't logged");
+    }
+
+    #[test]
+    fn alt_f_is_the_roboport_switch_and_not_a_pick_up() {
+        let kb = crate::keybinds::Keybinds::parse("");
+        let alt = crate::keybinds::Mods { alt: true, ..Default::default() };
+        let f = crate::keybinds::Input::Key(winit::keyboard::KeyCode::KeyF);
+        assert!(super::pick_press(&kb, f, Default::default()), "F picks up");
+        assert!(!super::pick_press(&kb, f, alt), "Alt + F is the switch, and doesn't pick up");
     }
 }

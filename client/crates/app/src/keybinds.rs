@@ -9,6 +9,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 
+use unleashed_assets::Words;
 use winit::event::MouseButton;
 use winit::keyboard::KeyCode;
 
@@ -94,6 +95,10 @@ pub enum Control {
     Blueprint,
     /// A new, empty upgrade planner in the hand (Alt + U by default).
     Upgrade,
+    /// Switch the character's personal roboport on or off (Alt + F by default), when its armour has one.
+    TogglePersonalRoboport,
+    /// Switch the character's movement bonus equipment on or off (Alt + E by default), when its armour has one.
+    ToggleMovementBonus,
     /// quick-bar-button-1 to 10: the number (1-10).
     QuickBar(u8),
 }
@@ -114,7 +119,7 @@ const QUICK_BAR_NAMES: [&str; 10] = [
 
 impl Control {
     /// Every control the client uses, in the order of `DEFAULTS`.
-    pub const ALL: [Control; 57] = [
+    pub const ALL: [Control; 59] = [
         Control::MoveUp,
         Control::MoveDown,
         Control::MoveLeft,
@@ -162,6 +167,8 @@ impl Control {
         Control::Deconstruct,
         Control::Blueprint,
         Control::Upgrade,
+        Control::TogglePersonalRoboport,
+        Control::ToggleMovementBonus,
         Control::QuickBar(1),
         Control::QuickBar(2),
         Control::QuickBar(3),
@@ -224,6 +231,8 @@ impl Control {
             Control::Deconstruct => "give-deconstruction-planner",
             Control::Blueprint => "give-blueprint",
             Control::Upgrade => "give-upgrade-planner",
+            Control::TogglePersonalRoboport => "toggle-personal-roboport",
+            Control::ToggleMovementBonus => "toggle-equipment-movement-bonus",
             Control::QuickBar(n) => QUICK_BAR_NAMES[usize::from(n) - 1],
         }
     }
@@ -308,6 +317,29 @@ pub fn describe(b: &Binding) -> String {
             name.strip_prefix("Key").or_else(|| name.strip_prefix("Digit")).unwrap_or(&name).to_string()
         }
     });
+    parts.join(" + ")
+}
+
+/// A binding as the game's own key names read it, for a tooltip: the modifiers first (control, shift, alt), then the
+/// key, joined by " + ". The words come from the interface's `control-keys` strings (`control`, `shift`, `alt`,
+/// `left-alt` for a lone Alt, and `mouse-button-1` to `-3`). Any other input is written as `describe` writes it,
+/// without its modifiers.
+pub fn describe_for(b: &Binding, words: &Words) -> String {
+    let word = |key: &str| words.ui("control-keys", key).to_string();
+    let mut parts = Vec::new();
+    for (on, key) in [(b.mods.control, "control"), (b.mods.shift, "shift"), (b.mods.alt, "alt")] {
+        if on {
+            parts.push(word(key));
+        }
+    }
+    let key = match b.input {
+        Input::Alt => word("left-alt"),
+        Input::Mouse(MouseButton::Left) => word("mouse-button-1"),
+        Input::Mouse(MouseButton::Right) => word("mouse-button-2"),
+        Input::Mouse(MouseButton::Middle) => word("mouse-button-3"),
+        input => describe(&Binding { mods: Mods::default(), input }),
+    };
+    parts.push(key);
     parts.join(" + ")
 }
 
@@ -443,7 +475,7 @@ fn parse_key(name: &str) -> Option<KeyCode> {
 
 /// Factorio 2.1's default for each control, as `config.ini` writes it: (name, main, alternative).
 /// An empty alternative means none.
-const DEFAULTS: [(&str, &str, &str); 57] = [
+const DEFAULTS: [(&str, &str, &str); 59] = [
     ("move-up", "W", ""),
     ("move-down", "S", ""),
     ("move-left", "A", ""),
@@ -491,6 +523,8 @@ const DEFAULTS: [(&str, &str, &str); 57] = [
     ("give-deconstruction-planner", "ALT + D", ""),
     ("give-blueprint", "ALT + B", ""),
     ("give-upgrade-planner", "ALT + U", ""),
+    ("toggle-personal-roboport", "ALT + F", ""),
+    ("toggle-equipment-movement-bonus", "ALT + E", ""),
     ("quick-bar-button-1", "1", ""),
     ("quick-bar-button-2", "2", ""),
     ("quick-bar-button-3", "3", ""),
@@ -1028,5 +1062,43 @@ mod tests {
         alt.step(true, true);
         alt.disarm();
         assert!(!alt.step(true, false));
+    }
+    #[test]
+    fn the_equipment_switches_are_alt_f_and_alt_e_and_alt_e_is_not_the_character_window() {
+        let kb = Keybinds::parse("");
+        let alt = Mods { alt: true, ..Mods::default() };
+        assert_eq!(kb.bindings(Control::TogglePersonalRoboport), &[Binding { mods: alt, input: key(KeyCode::KeyF) }]);
+        assert_eq!(kb.bindings(Control::ToggleMovementBonus), &[Binding { mods: alt, input: key(KeyCode::KeyE) }]);
+        assert_eq!(Control::from_name("toggle-personal-roboport"), Some(Control::TogglePersonalRoboport));
+        assert_eq!(Control::from_name("toggle-equipment-movement-bonus"), Some(Control::ToggleMovementBonus));
+        assert!(!kb.pressed(Control::OpenCharacter, key(KeyCode::KeyE), alt), "Alt + E isn't the character window");
+        assert!(kb.pressed(Control::OpenCharacter, key(KeyCode::KeyE), Mods::default()));
+        // F without Alt is still the pick-up key.
+        assert!(kb.held(Control::PickItems, key(KeyCode::KeyF)));
+    }
+
+    #[test]
+    fn a_binding_reads_for_a_tooltip_with_the_interface_words() {
+        let mut words = Words::default();
+        for (key, text) in [
+            ("control", "Control"),
+            ("shift", "Shift"),
+            ("alt", "Alt"),
+            ("left-alt", "Left Alt"),
+            ("mouse-button-1", "Left click"),
+            ("mouse-button-2", "Right click"),
+        ] {
+            words.ui.insert(("control-keys".to_string(), key.to_string()), text.to_string());
+        }
+        let ctrl = Mods { control: true, ..Mods::default() };
+        let both = Mods { shift: true, alt: true, ..Mods::default() };
+        let read = |mods, input| describe_for(&Binding { mods, input }, &words);
+        assert_eq!(read(ctrl, key(KeyCode::KeyC)), "Control + C");
+        assert_eq!(read(both, key(KeyCode::KeyR)), "Shift + Alt + R", "shift before alt, as the order says");
+        assert_eq!(read(Mods::default(), Input::Alt), "Left Alt", "a lone Alt");
+        assert_eq!(read(Mods::default(), Input::Mouse(MouseButton::Left)), "Left click");
+        assert_eq!(read(ctrl, Input::Mouse(MouseButton::Right)), "Control + Right click");
+        let wheel = read(Mods::default(), Input::WheelUp);
+        assert_eq!(wheel, "wheel up", "any other input as describe writes it");
     }
 }

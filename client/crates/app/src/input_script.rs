@@ -6,7 +6,7 @@
 //! The file is JSON: `{"steps": [...]}`, where each step is one of `{"wait_ms": N}`,
 //! `{"press": NAME}`, `{"release": NAME}`, `{"tap": NAME}`, `{"mouse": [X, Y]}` (world tiles),
 //! `{"mouse_stays": true}`, `{"shift": BOOL}`, `{"quickbar": N}` (the mouse over slot N, 1 to 10, of the quickbar's
-//! top row), `{"inventory": N}` and `{"trash": N}` (the mouse over slot N of the character window's main inventory or
+//! top row), `{"shortcut": NAME}` (the mouse over that button of the shortcut bar), `{"inventory": N}` and `{"trash": N}` (the mouse over slot N of the character window's main inventory or
 //! its trash, while the window is open), `{"click": BUTTON}` (BUTTON is `left`, `right` or `middle`; with
 //! `"with": "shift"` or `"with": "ctrl"` added to the same step, that key is held from the press to the release),
 //! `{"pick": ITEM}` (the mouse over that item's cell in the open item picker, its tab open and its row in view),
@@ -314,6 +314,9 @@ pub enum Step {
     Shift(bool),
     /// Puts the mouse over slot N (1 to 10) of the quickbar's top row, as a player's would be, until a `Mouse`.
     Quickbar(u32),
+    /// Puts the mouse over the shortcut bar's button of this prototype name, as a player's would be. Does nothing, with
+    /// an error in the log, while the bar isn't shown or has no such button.
+    Shortcut(String),
     /// Puts the mouse over slot N (1 to 10) of the character window's main inventory (`Trash`: its trash), as a
     /// player's would be. Does nothing, with an error in the log, while the window isn't open.
     Inventory(u32),
@@ -419,6 +422,7 @@ impl fmt::Display for Step {
             Step::MouseStays => write!(f, "mouse stays"),
             Step::Shift(on) => write!(f, "shift {}", if *on { "on" } else { "off" }),
             Step::Quickbar(slot) => write!(f, "quickbar {slot}"),
+            Step::Shortcut(name) => write!(f, "shortcut {name}"),
             Step::Inventory(slot) => write!(f, "inventory {slot}"),
             Step::Trash(slot) => write!(f, "trash {slot}"),
             Step::Chest(slot) => write!(f, "chest {slot}"),
@@ -923,6 +927,10 @@ fn parse_step(v: &Value) -> Result<Step> {
         "quickbar" => {
             let slot = value.as_u64().filter(|n| (1..=10).contains(n)).context("quickbar needs a slot from 1 to 10")?;
             Step::Quickbar(slot as u32)
+        }
+        "shortcut" => {
+            let name = value.as_str().filter(|n| !n.is_empty()).context("shortcut needs a button's name")?;
+            Step::Shortcut(name.to_string())
         }
         "click" => parse_click(value, None)?,
         "inventory" => Step::Inventory(window_slot(value, "inventory")?),
@@ -1478,6 +1486,17 @@ mod tests {
             assert!(Script::parse(&text).is_err(), "{bad} should be refused");
         }
         for bad in [r#"{"click": "back"}"#, r#"{"click": 1}"#] {
+            let text = format!(r#"{{"steps": [{bad}]}}"#);
+            assert!(Script::parse(&text).is_err(), "{bad} should be refused");
+        }
+    }
+
+    #[test]
+    fn a_shortcut_step_names_a_button() {
+        let script = Script::parse(r#"{"steps": [{"shortcut": "copy-paste-tool"}]}"#).unwrap();
+        assert_eq!(script.steps, vec![Step::Shortcut("copy-paste-tool".to_string())]);
+        assert_eq!(Step::Shortcut("undo".to_string()).to_string(), "shortcut undo");
+        for bad in [r#"{"shortcut": ""}"#, r#"{"shortcut": 3}"#] {
             let text = format!(r#"{{"steps": [{bad}]}}"#);
             assert!(Script::parse(&text).is_err(), "{bad} should be refused");
         }

@@ -927,17 +927,28 @@ impl AreaHand {
     }
 }
 
-/// Whether an area shortcut takes this press: Copy, Cut, Paste, Deconstruct, Blueprint or Upgrade, with the keys and
-/// modifiers the keybinds say.
+/// Whether an area shortcut takes this press: Copy, Cut, Paste, Deconstruct, Blueprint or Upgrade, or one of the
+/// equipment switches (Alt + F and Alt + E), with the keys and modifiers the keybinds say.
 pub fn is_shortcut(kb: &Keybinds, input: Input, mods: Mods) -> bool {
-    [Control::Copy, Control::Cut, Control::Paste, Control::Deconstruct, Control::Blueprint, Control::Upgrade]
-        .into_iter()
-        .any(|c| kb.pressed(c, input, mods))
+    [
+        Control::Copy,
+        Control::Cut,
+        Control::Paste,
+        Control::Deconstruct,
+        Control::Blueprint,
+        Control::Upgrade,
+        Control::TogglePersonalRoboport,
+        Control::ToggleMovementBonus,
+    ]
+    .into_iter()
+    .any(|c| kb.pressed(c, input, mods))
 }
 
 /// The controls an area tool's press passes through to: the tools' own keys, the clear, pipette and pick-up keys, the
-/// turns and flips, the quickbar (see `stops_at_tool`), walking, shooting and zoom.
-const PASS: [Control; 22] = [
+/// turns and flips, the equipment switches, the quickbar (see `stops_at_tool`), walking, shooting and zoom.
+const PASS: [Control; 24] = [
+    Control::TogglePersonalRoboport,
+    Control::ToggleMovementBonus,
     Control::Copy,
     Control::Cut,
     Control::Paste,
@@ -1078,6 +1089,7 @@ pub fn command_line(c: &Command) -> Option<String> {
             format!("planner window: slot {slot} set {what}")
         }
         Command::BlueprintInto { slot, area } => format!("area: new contents of slot {slot} [{}]", nums(area)),
+        Command::BookNew { item, .. } => format!("book: new {item} in the library stack"),
         _ => return None,
     })
 }
@@ -2923,5 +2935,15 @@ mod tests {
         assert!(hand.book);
         assert_eq!(hand.put_away(), Some(Command::BlueprintPut { to: None, record: false }));
         assert!(!hand.book && hand.held.is_none());
+    }
+
+    #[test]
+    fn the_equipment_switches_are_shortcuts_that_pass_an_area_tool() {
+        let kb = Keybinds::parse("");
+        let alt = Mods { alt: true, ..Mods::default() };
+        for key in [KeyCode::KeyF, KeyCode::KeyE] {
+            assert!(is_shortcut(&kb, Input::Key(key), alt));
+            assert!(!stops_at_tool(&kb, Input::Key(key), alt), "{key:?} with Alt goes on to the switches");
+        }
     }
 }
