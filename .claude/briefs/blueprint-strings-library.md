@@ -22,7 +22,9 @@ In the game, hidden, 1856x1016, interface scale 1, without mods.
 - **For scripts** `game.blueprints` and `player.blueprints` give the records, both read only as lists; `cursor_record` can't be set either. So a mod can't add, move or remove a record. Records of "My blueprints" are `valid_for_write == false`, those of the game's shelf can be changed (label, contents). `export_record` works for both.
 - So the library in our window is read only, as the plan says: a click takes a copy into the hand, and the record stays.
 
-**To find out first:** whether the records of "My blueprints" can still be read after the game was started anew (`is_preview`), and whether `player.blueprints` is there for the player the bridge plays.
+**Measured after a new start of the game:** the records of "My blueprints" are all there at once, without the library having been opened: `is_preview` false, with label, icons, entities and `export_record`. `player.blueprints` is there for player 1, which is the player the bridge plays in a single-player game (`puppet.owner()`). `contents` of a book and `get_active_index(player)` work too. Reading a field another kind of record has is an error, so every read needs a `pcall`.
+
+**The window's measurements** (list view, 80 main slots, interface scale 1; from the window's corner): 984 wide, 419 high. The left panel as in a book's window. On the right no header, picture or hint: a dark band from 39 to 124 with the three view buttons (middle at 56, the same places from the right as in a book's window) and the tabs "My blueprints" (460 to 560) and "Game blueprints" (562 to 680), both 87 to 124 high; the first place at 137, where a book's window has it at 222. Pitch, pictures, names and the empty place at the end are those of a book's window. A book of the library: the book's window, with the title "Blueprint library" and "My blueprints" as the first line in place of "Inventory: Character".
 
 ## Step 4c-2: strings
 
@@ -85,3 +87,61 @@ New `client/crates/app/src/string_window.rs`; `main.rs`, `input_script.rs`, `{bl
 `tools/capture/cases.json`, and `tools/capture/auto.py` for the script steps if it checks their names. `play-string-*`, `needs play test`: export and copy a blueprint, a page of a book and a planner; copy a blueprint, delete it, import it again and build it; a bad string; an import with something in the hand. Not while a run uses the files.
 
 **Not in this step:** the reason of a failed import, the progress of a long import, selecting part of the text.
+
+## Step 4c-3: the library, to look at and take copies from
+
+Branch `auto/library` in both repos, from `auto/strings`. One after the other: LB0 the bridge, LB1 the client's window, LB2 the client's hand and cases.
+
+**The idea:** a shelf of the library is a book that can't be changed. It has a slot number of its own: **-2 is "My blueprints", -3 is "Game blueprints"**, and a path leads down from it as from a book's slot. So `bk_open`, `bk_take` and `bp_get` and their answers stay as they are, and the client's book window shows it. There are no new messages. `bp_lib`, `bpl` and `bp_rec` stay for older clients, unchanged but for the fix in LB0.
+
+### LB0: the bridge
+
+`mod/scripts/planners.lua`, `docs/PROTOCOL.md`, `tools/protocol.py` (its checks of these commands and answers), `tests/world/03_research_circuits_map.py`, `tests/fake_factorio.lua` if its records lack something. One commit.
+
+1. **`libraries()`** takes its player from `puppet.owner()` in place of `storage.f3d.owner_index`, which is nil in a single-player game.
+2. **Records:** `record_for(i, pt)` gives the record at the path `pt` from shelf `i` (-2 `owner.blueprints`, -3 `game.blueprints`); nil for an empty path, an unknown place, more than `PATH_MAX` places, a place that isn't a whole number, or when something on the way isn't a book (`type` is `"blueprint-book"`). `contents` is sparse: index it, never use `#`.
+3. **`bk_open`** with `i` -2 or -3: `bkw` with that `i`. With an empty path it is the shelf: the rows are its records in order, `size` their number, `a` 0, no `name`, `text` or `ic`. An empty shelf, or no owner, is `size` 0 and no rows, not `no`. With a path it is that book: `name`, `text` and `ic` as for an item, `a` from `get_active_index(puppet.owner())` (1 when that fails), `size` from `contents_size`. Not a book: `bkw` with `no` 1, without a message.
+   - A row is as in `send_book`: place, `name` of the record (the item's), label, description, icons, set (0 for a blueprint whose `is_blueprint_setup()` is false). A book without icons shows those of its active page, and of that one's active page when it is a book, at most `PATH_MAX` deep.
+   - `send_book` is split so that one function makes the parts from the rows and the head, for stacks and records both.
+4. **`bp_get`** with such an `i` and `pt`: the record's `export_record()` as the string, `item` the record's `name`. Nothing there, a shelf itself, an error or an empty string: the answer with `err`, as now.
+5. **`bk_take`** with such an `i`: the record stays where it is, a copy is made by `export_record` and `import_stack`.
+   - `k` 0: first `put_away(c)`; refused: `save_refused(q, i)` and nothing changes. Then the string goes into the library stack. It isn't kept: `lib_keep` and `lib_from` are nil, so that letting go of it clears it. Answers `bp_ok` {q, i = -1, item}, then `look_at(c, -1)`. No `bkw`: the shelf hasn't changed.
+   - `k` 1: a copy into the first empty main slot; none: the message "Inventory full". Then `puppet.send_inventory_now()`. No other answer.
+   - `k` 2: is refused as an unknown `k` is now.
+   - The string can't be had or doesn't import (1 or an error; -1 is an import with errors and is taken, with the message it has now): the message "That blueprint can't be read", the stack is cleared, and for `k` 0 `bp_ok` with `no` 1, then `look_at(c, -1)`.
+6. **`bp_put`** gets an optional `rec` 1: the library stack is a record's copy. With `to` it then goes into that slot as a kept one does (an empty slot takes it; another blueprint, planner or book is swapped with it). After a swap `lib_keep` is true and `lib_from` nil, because what came out is the player's own. Without `to`, `rec` changes nothing.
+7. Every other command with `i` -2 or -3 is refused as it is now for a slot that doesn't exist: nothing may write a record.
+
+**Tests** (they add no ticks, and reuse no shared name): the shelf of each kind, and an empty one; a book in it, a book in that book; a sparse book; icons of a book without its own; `bp_get` of a record and of a page, and of a shelf (`err`); `k` 0 with an empty hand, with a kept blueprint in the hand (it goes to the inventory), and with a full inventory (refused, the library stack the same); `bp_put` afterwards clears it, with `to` and `rec` it is in the slot, and with a swap the other one is kept; `k` 1; a record that can't be exported; `bk_put`, `bk_label`, `bp_del` and `bp_save` with `i` -2 change nothing.
+
+### LB1: the client's window
+
+`client/crates/app/src/{book_window,main,keybinds,input_script}.rs`. One commit.
+
+1. **`book_window.rs`:** `pub const MY_SHELF: i32 = -2; pub const GAME_SHELF: i32 = -3;` and `pub fn is_shelf(slot: i32) -> bool` for the two. `Open::in_library(&self)` is `is_shelf(self.slot)`; `Open::root(&self)` is that with an empty path.
+2. **The shelf** (`root`): no header, picture, lines, pencil, name or hint are drawn or hit. The band goes from 39 to 124, the view buttons' middle is at 56, the places begin at 137 (the slots view at 135), and the window's height is a book's less 85 (the left panel's slots still set the least height). Two tabs as in "The window's measurements", drawn with `gui.buttons["tab"]` as `planner_window.rs` draws its tabs, with the words `private-shelf` and `game-blueprints-title` of `[gui-blueprint-library]`; their tooltips are `private-shelf-tooltip` and `game-blueprints-title-tooltip`. New `Hit::Shelf(i32)`; a left click on the tab that isn't shown gives the new `Outcome::Shelf(i32)`, and `main.rs` asks for that shelf.
+3. **A book of the library:** the first line is the shelf's word in place of "Inventory: Character". The pencil isn't drawn or hit; the name opens nothing. Upgrade and Delete are drawn with the disabled look and do nothing; neither has a tooltip then. Copy and Export work (LB2). No hint about the active blueprint, and the cycle keys do nothing to the window.
+4. **Both** have the title `title` of `[gui-blueprint-library]`.
+5. **Opening:** new `Control::BlueprintLibrary`, the game's control `toggle-blueprint-library`, default B (see the other controls in `keybinds.rs`). It opens the shelf last shown (`App::shelf: i32`, at first `MY_SHELF`), from the world and from the character's, a chest's, a blueprint's, a planner's or a book's window, which it replaces as a book opened from the inventory does. With the library open it closes it, and so do E, Escape in the shelf, and the close button. Not while a text field has the keyboard, and not when the character is dead.
+6. **A right click** on a book of the library opens it, as a page of a book does (`BookRef` with the shelf as slot). Escape there goes back one step, as for books. A right click on a blueprint or planner does nothing in this step.
+7. **What follows a book's slot** must leave a shelf alone: `slot_is_book` checks in `book_frame` and elsewhere (a shelf never goes missing), `window_follow`, the refresh after a `BlueprintPut` or changed slots, and `is_own_slot`.
+8. **Log line:** the window's `book: open|now slot S path P, N pages, active A` stays, with slot -2 or -3.
+
+**Tests:** hits of the tabs, view buttons and places in all three views of a shelf; the heights (419 for 80 slots and 2 records in the list view); that no press in a library window gives `Put`, `Delete`, `Label` or `Page`; the key opens and closes; `slot_is_book`'s users with a shelf.
+
+### LB2: the hand, and the cases
+
+`client/crates/app/src/{area,book_window,main}.rs`, `client/crates/protocol/src/messages.rs`, `tools/capture/cases.json`, `tools/capture/auto.py` if it checks step names. One commit for the client, one for the cases.
+
+1. **Left click** on a place with an empty hand: a copy comes into the hand. `Outcome::Take(path, BookTake::Hand)` as for a book; `AreaHand` gets `record: bool` (false by default, and cleared with `keep`) and `begin_record(&mut self) -> Option<Command>`, which is `begin_copy` with `keep` false and `record` true. The place shows the hand (`hand_from`) until the hand lets go.
+2. **Shift + left click, and Ctrl + left click:** `BookTake::One`, a copy into the inventory. `BookTake::All` is never sent for a shelf.
+3. **With something in the hand:** a click on the place the copy came from puts the copy away (as Q does). Every other click on a place does nothing and shows no notice: a mod can't put anything into the library. Shift or Ctrl + click on a main slot is an ordinary `Main` click.
+4. **Q** lets go of the copy and it is gone; it doesn't go to the inventory.
+5. **A click on a main slot** with the copy in the hand puts it there: `library_to_slot` accepts `record` as it accepts `keep`, and sends `BlueprintPut { to, record: true }` (`rec` 1, left out when false). After a swap the hand's item is kept: `keep` true, `record` false.
+6. **Copy** of a library book: `BookTake::Hand` of its path, as in 1, and the window stays open. **Export**: `StringGet` with the shelf as slot and the path.
+7. With the copy in the hand, closing the window with B or E leaves it there, and it builds as a blueprint from the inventory does.
+8. **Cases** `play-library-*`, `needs play test`. A script can't put anything into the library, so these only use what any machine has: B opens and closes it; the tabs; B from the character's window. They expect log lines without the number of pages.
+
+**Tests:** the JSON of `BlueprintPut` with and without `rec`; each click of 1 to 3 with an empty hand, a library copy, a kept blueprint and an iron plate; Q; the swap.
+
+**Not in this step:** the windows of blueprints and planners in the library; search; the arrow buttons in the title; changing anything in the library (mods can't).
