@@ -38,6 +38,16 @@ impl UndoOrder {
         Some(id)
     }
 
+    /// Whether there is an action to undo.
+    pub fn can_undo(&self) -> bool {
+        !self.done.is_empty()
+    }
+
+    /// Whether there is an undone action to redo.
+    pub fn can_redo(&self) -> bool {
+        !self.undone.is_empty()
+    }
+
     /// Forgets every action (a new session has its own).
     pub fn clear(&mut self) {
         self.done.clear();
@@ -92,6 +102,18 @@ mod tests {
         let mut o = UndoOrder::default();
         assert_eq!(o.undo(), None);
         assert_eq!(o.redo(), None);
+    }
+
+    #[test]
+    fn can_undo_and_can_redo_follow_the_two_lists() {
+        let mut o = UndoOrder::default();
+        assert!(!o.can_undo() && !o.can_redo());
+        o.remember(1);
+        assert!(o.can_undo() && !o.can_redo());
+        o.undo();
+        assert!(!o.can_undo() && o.can_redo());
+        o.redo();
+        assert!(o.can_undo() && !o.can_redo());
     }
 
     #[test]

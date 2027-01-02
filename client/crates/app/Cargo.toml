@@ -8,6 +8,7 @@ repository.workspace = true
 [dependencies]
 unleashed-render = { path = "../render" }
 winit.workspace = true
+smithay-clipboard.workspace = true
 pollster.workspace = true
 anyhow.workspace = true
 log.workspace = true
@@ -19,5 +20,7 @@ unleashed-world = { path = "../world" }
 unleashed-assets = { path = "../assets" }
 serde_json.workspace = true
 ab_glyph.workspace = true
+base64.workspace = true
+flate2.workspace = true
 
 [dev-dependencies]

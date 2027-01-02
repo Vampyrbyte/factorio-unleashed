@@ -7,12 +7,14 @@
 //! comparing against the game's own screenshots: both go through one encoding path, so a capture
 //! is exactly what the window would show.
 
+mod chart_pass;
 pub mod game_shader;
 mod ghost_pass;
 mod light_pass;
 mod overlay_pass;
 mod shadow_pass;
 mod sprite_pass;
+mod ui_pass;
 mod water_pass;
 mod world_pass;
 
@@ -23,10 +25,12 @@ use anyhow::{Context, Result, anyhow};
 use bytemuck::{Pod, Zeroable};
 use glam::DVec2;
 
+pub use chart_pass::{CHART_SLOTS, ChartDot, ChartPanel, ChartQuad};
 pub use sprite_pass::{
     AtlasRegion, SPRITE_ADDITIVE, SPRITE_AREA, SPRITE_DISC, SPRITE_DISPLAY, SPRITE_GHOST, SPRITE_GHOST_PLACED,
-    SPRITE_LIGHT, SPRITE_MASKED, SPRITE_SHADOW, SpriteInstance,
+    SPRITE_LIGHT, SPRITE_MASKED, SPRITE_SHADOW, SPRITE_SMOOTH, SpriteInstance,
 };
+pub use ui_pass::{UiQuad, UiRegion};
 pub use water_pass::{WaterEffect, WaterTile};
 pub use wgpu::PresentMode;
 pub use world_pass::BoxInstance;
@@ -68,6 +72,51 @@ struct CameraUniform {
     /// Game time in ticks, wrapped at `SMEAR_WRAP`.
     ticks: f32,
     viewport: [f32; 2],
+}
+
+/// A part of the window drawn from a camera of its own: the sprites of the panel show the world around `centre`,
+/// with `pixels_per_tile`, in the middle of `rect`. They are drawn over the interface's first `after` quads, so
+/// the quads from `after` on lie over them. Clipped to `rect`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Panel {
+    /// How many of the interface's quads are drawn before the panel.
+    pub after: usize,
+    /// `[x, y, w, h]` in window pixels.
+    pub rect: [f32; 4],
+    /// The world place at the middle of `rect`, in tiles.
+    pub centre: DVec2,
+    /// Physical pixels per tile in the panel.
+    pub pixels_per_tile: f64,
+}
+
+/// The camera uniform for a view centred on `centre` in a window of `size`, at `ticks` of game time.
+fn camera_uniform(centre: DVec2, pixels_per_tile: f64, ticks: f64, size: (u32, u32)) -> CameraUniform {
+    let tile = centre.floor();
+    CameraUniform {
+        tile: [tile.x as i32, tile.y as i32],
+        frac: [(centre.x - tile.x) as f32, (centre.y - tile.y) as f32],
+        pixels_per_tile: pixels_per_tile as f32,
+        ticks: ticks.rem_euclid(SMEAR_WRAP) as f32,
+        viewport: [size.0 as f32, size.1 as f32],
+    }
+}
+
+/// The centre of a panel's camera, so that its `centre` is drawn at the middle of its rectangle. The camera keeps
+/// the whole window as its viewport.
+fn panel_camera(panel: &Panel, size: (u32, u32)) -> DVec2 {
+    let [x, y, w, h] = panel.rect.map(f64::from);
+    let rect_middle = DVec2::new(x + w / 2.0, y + h / 2.0);
+    let window_middle = DVec2::new(f64::from(size.0), f64::from(size.1)) / 2.0;
+    panel.centre - (rect_middle - window_middle) / panel.pixels_per_tile
+}
+
+/// The scissor rectangle `[x, y, w, h]` of a panel's `rect`: each edge rounded, then clamped to the window. None
+/// when nothing of it is in the window.
+fn panel_scissor(rect: [f32; 4], size: (u32, u32)) -> Option<[u32; 4]> {
+    let edge = |v: f32, max: u32| v.round().clamp(0.0, max as f32) as u32;
+    let (left, top) = (edge(rect[0], size.0), edge(rect[1], size.1));
+    let (right, bottom) = (edge(rect[0] + rect[2], size.0), edge(rect[1] + rect[3], size.1));
+    (right > left && bottom > top).then_some([left, top, right - left, bottom - top])
 }
 
 /// How a frame is lit. All zero by day.
@@ -116,14 +165,25 @@ pub struct Renderer {
     ghosts: GhostPass,
     lights: LightPass,
     overlay: overlay_pass::OverlayPass,
+    /// The interface's pictures and their quads (see [`Renderer::set_ui`]).
+    ui: ui_pass::UiPass,
+    /// The game's charts and the map's panels (see [`Renderer::set_charts`]).
+    charts: chart_pass::ChartPass,
     /// The lighting for the next frames drawn or captured.
     lighting: Lighting,
-    /// The game's water shader, once [`Renderer::enable_water`] succeeds.
-    water: Option<WaterPass>,
+    /// The game's water shader, one pass per water effect, once [`Renderer::enable_water`] succeeds.
+    /// Empty: water is off.
+    water: Vec<WaterPass>,
     /// The frame-sized target the shoreline effect maps are drawn into, for the water shader.
     water_mask: Option<wgpu::Texture>,
     camera_buffer: wgpu::Buffer,
     camera_bind_group: wgpu::BindGroup,
+    /// The panel drawn over the interface, if any (see [`Renderer::set_panel`]).
+    panel: Option<Panel>,
+    /// The panel's sprites, drawn with the panel's own camera.
+    panel_sprites: Vec<SpriteInstance>,
+    panel_camera_buffer: wgpu::Buffer,
+    panel_camera_bind_group: wgpu::BindGroup,
 }
 
 impl Renderer {
@@ -242,6 +302,17 @@ impl Renderer {
             layout: &camera_layout,
             entries: &[wgpu::BindGroupEntry { binding: 0, resource: camera_buffer.as_entire_binding() }],
         });
+        let panel_camera_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("panel camera"),
+            size: std::mem::size_of::<CameraUniform>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let panel_camera_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("panel camera"),
+            layout: &camera_layout,
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: panel_camera_buffer.as_entire_binding() }],
+        });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("grid"),
             bind_group_layouts: &[Some(&camera_layout)],
@@ -275,6 +346,8 @@ impl Renderer {
         let ghosts = GhostPass::new(&device, config.format);
         let lights = LightPass::new(&device, &queue, config.format.remove_srgb_suffix());
         let overlay = overlay_pass::OverlayPass::new(&device, config.format.remove_srgb_suffix());
+        let ui = ui_pass::UiPass::new(&device, config.format.remove_srgb_suffix());
+        let charts = chart_pass::ChartPass::new(&device, config.format.remove_srgb_suffix());
 
         Self {
             world,
@@ -283,8 +356,10 @@ impl Renderer {
             ghosts,
             lights,
             overlay,
+            ui,
+            charts,
             lighting: Lighting::default(),
-            water: None,
+            water: Vec::new(),
             water_mask: None,
             surface,
             device,
@@ -295,6 +370,10 @@ impl Renderer {
             grid_pipeline,
             camera_buffer,
             camera_bind_group,
+            panel: None,
+            panel_sprites: Vec::new(),
+            panel_camera_buffer,
+            panel_camera_bind_group,
         }
     }
 
@@ -303,10 +382,43 @@ impl Renderer {
         self.lighting = lighting;
     }
 
+    /// Sets the panel drawn over the interface from now on, with its sprites (None drops the panel and its
+    /// sprites). Kept until the next call.
+    pub fn set_panel(&mut self, panel: Option<Panel>, sprites: Vec<SpriteInstance>) {
+        self.panel_sprites = if panel.is_some() { sprites } else { Vec::new() };
+        self.panel = panel;
+    }
+
     /// Sets the overlay drawn over the frames from now on (None: no overlay, and it costs nothing). It is
     /// kept until the next call.
     pub fn set_overlay(&mut self, overlay: Option<&Overlay>) {
         self.overlay.set(&self.device, &self.queue, overlay);
+    }
+
+    /// Adds an interface picture (straight-alpha sRGB RGBA8, `w` by `h`) to the interface atlas, and returns where
+    /// it is: the region its quads draw. Kept for the renderer's life, so it is added once. None for an empty
+    /// picture, one too big for a page (2048 pixels), or when the device has no room for another page.
+    pub fn add_ui_picture(&mut self, w: u32, h: u32, rgba: &[u8]) -> Option<UiRegion> {
+        self.ui.add(&self.device, &self.queue, w, h, rgba)
+    }
+
+    /// Sets the interface's quads, drawn over the lit scene from now on in the order given (later ones over earlier
+    /// ones), and under the overlay. Kept until the next call; an empty list draws nothing.
+    pub fn set_ui(&mut self, quads: &[UiQuad]) {
+        self.ui.set(&self.device, &self.queue, quads);
+    }
+
+    /// Writes a chunk's chart picture (RGBA8, 32 by 32, row by row from the north-west) into `slot`, which is below
+    /// [`CHART_SLOTS`]. A slot past that is left out.
+    pub fn upload_chart(&mut self, slot: u32, pixels: &[u8; 4096]) {
+        self.charts.upload(&self.queue, slot, pixels);
+    }
+
+    /// Sets the map's panels from now on. `view` is drawn over the lit scene and under the interface's quads. `mini`
+    /// is drawn after the first `n` of the interface's quads, and before the rest (`n` is cut to the panel's number,
+    /// when there is one). None drops a panel. Kept until the next call.
+    pub fn set_charts(&mut self, view: Option<ChartPanel>, mini: Option<(usize, ChartPanel)>) {
+        self.charts.set(&self.device, &self.queue, view, mini);
     }
 
     /// Sets the night colour table: 256 x 16 RGBA8, as in the game's files (the pixel at (x, y) is
@@ -371,7 +483,7 @@ impl Renderer {
     pub fn remove_chunk(&mut self, chunk: (i32, i32)) {
         self.world.remove_chunk(chunk);
         self.sprites.remove_chunk(chunk);
-        if let Some(w) = &mut self.water {
+        for w in &mut self.water {
             w.remove_chunk(chunk);
         }
     }
@@ -379,28 +491,40 @@ impl Renderer {
     pub fn clear_chunks(&mut self) {
         self.world.clear_chunks();
         self.sprites.clear_chunks();
-        if let Some(w) = &mut self.water {
+        for w in &mut self.water {
             w.clear();
         }
     }
 
-    /// Draws water with the game's own water shader pair (see `water_pass`). On error water stays
-    /// as the tiles' pictures.
+    /// Draws water with the game's own water shader pair (see `water_pass`), one pass for each of
+    /// `effects`, in their order: a tile's `WaterTile::effect` is its effect's place here. When one
+    /// fails, none is kept, water is off and the error is returned: the tiles stay as their pictures.
     pub fn enable_water(
         &mut self,
         vert: &unleashed_assets::shaders::Compiled,
         frag: &unleashed_assets::shaders::Compiled,
-        effect: &WaterEffect,
+        effects: &[WaterEffect],
     ) -> Result<()> {
+        anyhow::ensure!(!effects.is_empty(), "no water effects");
         let format = self.config.format.remove_srgb_suffix();
-        self.water = Some(WaterPass::new(&self.device, &self.queue, vert, frag, format, effect)?);
         self.water_mask = None;
-        self.ensure_water_mask()
+        self.water.clear();
+        self.water = effects
+            .iter()
+            .map(|e| WaterPass::new(&self.device, &self.queue, vert, frag, format, e))
+            .collect::<Result<Vec<WaterPass>>>()?;
+        if let Err(e) = self.ensure_water_mask() {
+            self.water.clear();
+            return Err(e);
+        }
+        Ok(())
     }
 
-    /// (Re)creates the water mask at the frame's size, and binds it to the water shader.
+    /// (Re)creates the water mask at the frame's size, and binds it to every water pass.
     fn ensure_water_mask(&mut self) -> Result<()> {
-        let Some(water) = &mut self.water else { return Ok(()) };
+        if self.water.is_empty() {
+            return Ok(());
+        }
         let (w, h) = (self.config.width, self.config.height);
         if self.water_mask.as_ref().is_some_and(|t| (t.width(), t.height()) == (w, h)) {
             return Ok(());
@@ -419,22 +543,29 @@ impl Renderer {
             format: Some(sprite_pass::WATER_MASK_FORMAT.remove_srgb_suffix()),
             ..Default::default()
         });
-        water.set_water_mask(&self.device, &self.queue, &raw)?;
+        for water in &mut self.water {
+            water.set_water_mask(&self.device, &self.queue, &raw)?;
+        }
         self.water_mask = Some(texture);
         Ok(())
     }
 
     pub fn water_enabled(&self) -> bool {
-        self.water.is_some()
+        !self.water.is_empty()
     }
 
     /// Replaces a chunk's water tiles (drawn by the water shader, over its terrain) and
-    /// shoreline effect maps (drawn into the water mask it reads).
+    /// shoreline effect maps (drawn into the water mask it reads). Each water pass gets the tiles of
+    /// its own effect; a pass without any removes the chunk.
     pub fn set_chunk_water(&mut self, chunk: (i32, i32), tiles: &[WaterTile], effects: &[SpriteInstance]) {
-        if let Some(w) = &mut self.water {
-            w.set_chunk(&self.device, &self.queue, chunk, tiles);
-            self.sprites.set_chunk_effects(&self.device, &self.queue, chunk, effects);
+        if self.water.is_empty() {
+            return;
         }
+        let split = water_pass::split_by_effect(tiles, self.water.len());
+        for (w, own) in self.water.iter_mut().zip(&split) {
+            w.set_chunk(&self.device, &self.queue, chunk, own);
+        }
+        self.sprites.set_chunk_effects(&self.device, &self.queue, chunk, effects);
     }
 
     /// Replaces a chunk's terrain: sprites drawn after its map colours and before everything else,
@@ -615,17 +746,22 @@ impl Renderer {
         let scene = if night { Some(self.lights.scene(&self.device, size, frame.format())) } else { None };
         let drawn = scene.as_ref().unwrap_or(frame);
         let target = drawn.create_view(&wgpu::TextureViewDescriptor::default());
-        let tile = view.centre.floor();
-        let uniform = CameraUniform {
-            tile: [tile.x as i32, tile.y as i32],
-            frac: [(view.centre.x - tile.x) as f32, (view.centre.y - tile.y) as f32],
-            pixels_per_tile: view.pixels_per_tile as f32,
-            ticks: view.ticks.rem_euclid(SMEAR_WRAP) as f32,
-            viewport: [self.config.width as f32, self.config.height as f32],
-        };
+        let uniform = camera_uniform(view.centre, view.pixels_per_tile, view.ticks, size);
         self.queue.write_buffer(&self.camera_buffer, 0, bytemuck::bytes_of(&uniform));
+        let panel = self.panel;
+        if let Some(panel) = panel {
+            let centre = panel_camera(&panel, size);
+            let uniform = camera_uniform(centre, panel.pixels_per_tile, view.ticks, size);
+            self.queue.write_buffer(&self.panel_camera_buffer, 0, bytemuck::bytes_of(&uniform));
+        }
         self.world.prepare(&self.device, &self.queue, boxes);
-        self.sprites.prepare(&self.device, &self.queue, sprites);
+        // The panel's sprites follow the frame's in the instance buffer.
+        if self.panel_sprites.is_empty() {
+            self.sprites.prepare(&self.device, &self.queue, sprites);
+        } else {
+            let all: Vec<SpriteInstance> = sprites.iter().chain(&self.panel_sprites).copied().collect();
+            self.sprites.prepare(&self.device, &self.queue, &all);
+        }
         // Chunks in view (a big tile picture never reaches past its chunk).
         let half = DVec2::new(self.config.width as f64, self.config.height as f64) * 0.5 / view.pixels_per_tile;
         let lo = ((view.centre - half) / CHUNK_TILES).floor();
@@ -635,15 +771,16 @@ impl Renderer {
             log::warn!("water drawn without its mask: {e:#}");
         }
         let world_chunks = self.world.has_chunks();
-        if let Some(w) = self.water.as_mut().filter(|w| w.has_chunks() && world_chunks) {
-            let viewport = (self.config.width, self.config.height);
+        let viewport = (self.config.width, self.config.height);
+        for w in self.water.iter_mut().filter(|w| w.has_chunks() && world_chunks) {
             w.prepare(&self.queue, view.centre, view.pixels_per_tile, viewport, view.ticks);
         }
+        let water_chunks = self.water.iter().any(WaterPass::has_chunks);
 
         let mut encoder = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("frame") });
         // The shoreline effect maps into the water mask.
         if let Some(mask) = &self.water_mask
-            && self.water.as_ref().is_some_and(|w| w.has_chunks())
+            && water_chunks
             && world_chunks
         {
             let view = mask.create_view(&Default::default());
@@ -678,16 +815,15 @@ impl Renderer {
         }
         // Water over the terrain (the land's edges show through it near shores, as in the game),
         // through a non-sRGB view: the game's shader writes display values.
-        if let Some(w) = &self.water
-            && w.has_chunks()
-            && self.world.has_chunks()
-        {
+        if water_chunks && world_chunks {
             let raw = drawn.create_view(&wgpu::TextureViewDescriptor {
                 format: Some(drawn.format().remove_srgb_suffix()),
                 ..Default::default()
             });
-            let mut pass = begin(&mut encoder, "water", &raw, false, w.outputs);
-            w.draw(&mut pass, xs, ys);
+            for w in self.water.iter().filter(|w| w.has_chunks()) {
+                let mut pass = begin(&mut encoder, "water", &raw, false, w.outputs);
+                w.draw(&mut pass, xs, ys);
+            }
         }
         // Through a non-sRGB view: the shadows and the lighting are factors on display values.
         let raw = drawn.create_view(&wgpu::TextureViewDescriptor {
@@ -782,6 +918,39 @@ impl Renderer {
             });
             let mut pass = begin(&mut encoder, "lighting", &frame_raw, false, 1);
             self.lights.apply(&self.device, &mut pass);
+        }
+        // The map's view over the lit scene, then the interface's quads over it and under the overlay, in display
+        // values. The minimap lies between two runs of the quads, and the panel's sprites over the quads before its
+        // number.
+        {
+            let frame_raw = frame.create_view(&wgpu::TextureViewDescriptor {
+                format: Some(frame.format().remove_srgb_suffix()),
+                ..Default::default()
+            });
+            self.ui.write_screen(&self.queue, size);
+            self.charts.write_screen(&self.queue, size);
+            self.charts.draw_view(&mut encoder, &frame_raw, size);
+            let quads = self.ui.len();
+            let after = panel.map_or(quads, |p| p.after.min(quads as usize) as u32);
+            let mut from = 0;
+            if let Some(mini) = self.charts.mini_at() {
+                // The minimap's number is never past the panel's.
+                let mini = mini.min(after as usize) as u32;
+                self.ui.draw(&mut encoder, &frame_raw, 0..mini);
+                self.charts.draw_mini(&mut encoder, &frame_raw, size);
+                from = mini;
+            }
+            self.ui.draw(&mut encoder, &frame_raw, from..after);
+            if let Some(panel) = panel
+                && let Some([x, y, w, h]) = panel_scissor(panel.rect, size)
+            {
+                let mut pass = begin(&mut encoder, "panel", &frame_raw, false, 1);
+                pass.set_scissor_rect(x, y, w, h);
+                let first = sprites.len() as u32;
+                let end = first + self.panel_sprites.len() as u32;
+                self.sprites.draw(&mut pass, &self.panel_camera_bind_group, first..end);
+            }
+            self.ui.draw(&mut encoder, &frame_raw, after..quads);
         }
         // The overlay over the finished frame, after the night's lighting, in display values.
         if self.overlay.is_set() {
@@ -968,7 +1137,7 @@ mod tests {
 
     /// The identity table strip, 256 x 16: pixel (x, y) is the colour that input `(x % 16, y, x / 16)`
     /// maps to.
-    fn identity_strip() -> Vec<u8> {
+    pub(crate) fn identity_strip() -> Vec<u8> {
         (0..256 * 16)
             .flat_map(|i| {
                 let (x, y) = (i % 256, i / 256);
@@ -1080,5 +1249,96 @@ mod tests {
         renderer.set_night_lut(&identity_strip(), 256, 16).expect("the table size");
         renderer.set_lighting(Lighting { lut_weight: 1.0, grey: 0.0 });
         check_overlay(&mut renderer);
+    }
+
+    fn panel_at(rect: [f32; 4], centre: DVec2, pixels_per_tile: f64) -> Panel {
+        Panel { after: 0, rect, centre, pixels_per_tile }
+    }
+
+    #[test]
+    fn a_panel_centre_in_the_middle_of_the_window_keeps_its_camera() {
+        let centre = DVec2::new(3.0, -2.0);
+        let panel = panel_at([168.0, 118.0, 64.0, 64.0], centre, 64.0);
+        assert_eq!(panel_camera(&panel, (400, 300)), centre);
+    }
+
+    #[test]
+    fn a_panel_64_pixels_right_of_the_middle_is_one_tile_less_in_x() {
+        let centre = DVec2::new(3.0, -2.0);
+        let panel = panel_at([232.0, 118.0, 64.0, 64.0], centre, 64.0);
+        assert_eq!(panel_camera(&panel, (400, 300)), centre - DVec2::new(1.0, 0.0));
+    }
+
+    #[test]
+    fn a_panel_scissor_rounds_its_edges_and_keeps_what_is_inside() {
+        assert_eq!(panel_scissor([10.4, 20.6, 30.0, 40.0], (100, 100)), Some([10, 21, 30, 40]));
+    }
+
+    #[test]
+    fn a_panel_scissor_over_an_edge_is_clamped_to_the_window() {
+        assert_eq!(panel_scissor([-10.0, 80.0, 30.0, 40.0], (100, 100)), Some([0, 80, 20, 20]));
+    }
+
+    #[test]
+    fn a_panel_scissor_wholly_outside_the_window_is_none() {
+        assert_eq!(panel_scissor([120.0, 10.0, 20.0, 20.0], (100, 100)), None);
+        assert_eq!(panel_scissor([-30.0, 10.0, 20.0, 20.0], (100, 100)), None);
+        assert_eq!(panel_scissor([10.0, 10.0, 0.0, 20.0], (100, 100)), None);
+    }
+
+    /// Checks a panel over a 64 x 64 window: a red sprite, larger than the panel's 32 x 32 rectangle at (16, 16),
+    /// shows inside the rectangle only, and the interface quads lie around it: the green quad before the panel
+    /// under it, the blue quad after the panel over it. A frame sprite off the window comes first in the buffer.
+    fn check_panel(renderer: &mut Renderer) {
+        let white = renderer.add_sprite(1, 1, &[255, 255, 255, 255]).expect("room in the atlas");
+        let sprite = SpriteInstance {
+            tile: [-1, -1],
+            size: [2.0, 2.0],
+            uv_min: white.uv_min,
+            uv_max: white.uv_max,
+            layer: white.layer,
+            tint: [1.0, 0.0, 0.0, 1.0],
+            ..Default::default()
+        };
+        // A frame sprite of another colour, far off the window: the panel's sprites must follow it in the buffer.
+        let frame = SpriteInstance { tile: [40, 40], tint: [0.0, 1.0, 0.0, 1.0], ..sprite };
+        let view = View { centre: glam::DVec2::ZERO, pixels_per_tile: 32.0, ticks: 0.0 };
+        let rect = [16.0, 16.0, 32.0, 32.0];
+        let panel = Panel { after: 1, rect, centre: glam::DVec2::ZERO, pixels_per_tile: 32.0 };
+        let region = renderer.add_ui_picture(1, 1, &[255, 255, 255, 255]).expect("a picture");
+        let quad = |at: [f32; 2], size: [f32; 2], tint: [f32; 4]| UiQuad { at, size, region, tint, invert: false };
+        renderer.set_ui(&[
+            quad([0.0, 0.0], [64.0, 64.0], [0.0, 1.0, 0.0, 1.0]),
+            quad([24.0, 24.0], [16.0, 16.0], [0.0, 0.0, 1.0, 1.0]),
+        ]);
+        renderer.set_panel(None, Vec::new());
+        let without = renderer.capture(&view, &[frame], &[]).expect("a capture without the panel");
+        renderer.set_panel(Some(panel), vec![sprite]);
+        let with = renderer.capture(&view, &[frame], &[]).expect("a capture with the panel");
+        renderer.set_panel(None, Vec::new());
+        renderer.set_ui(&[]);
+        let at = |px: &[u8], x: usize, y: usize| -> [u8; 3] {
+            let i = (y * 64 + x) * 4;
+            [px[i], px[i + 1], px[i + 2]]
+        };
+        let near = |got: [u8; 3], want: [u8; 3]| got.iter().zip(want).all(|(g, w)| g.abs_diff(w) <= 2);
+        assert!(near(at(&with, 20, 20), [255, 0, 0]), "the sprite over the quad before the panel");
+        assert!(near(at(&with, 32, 32), [0, 0, 255]), "the quad after the panel over the sprite");
+        assert!(near(at(&with, 4, 4), [0, 255, 0]), "outside the panel, the quad only");
+        for y in 0..64 {
+            for x in 0..64 {
+                let inside = (16..48).contains(&x) && (16..48).contains(&y);
+                if !inside {
+                    assert_eq!(at(&with, x, y), at(&without, x, y), "the pixel ({x}, {y}) outside the panel");
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn a_panel_shows_its_sprites_inside_its_rectangle_under_the_later_quads() {
+        let mut renderer = Renderer::new_offscreen((64, 64)).expect("a Vulkan adapter");
+        check_panel(&mut renderer);
     }
 }
