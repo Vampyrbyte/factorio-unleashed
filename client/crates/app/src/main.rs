@@ -495,6 +495,8 @@ struct App {
     string: Option<string_window::Open>,
     /// The string window's request on its way: its window opens with the answer for its number.
     string_ask: Option<StringAsk>,
+    /// The number of the import's request on its way: its answer (`bp_ok`) is the import's, and no window's.
+    import_ask: Option<u32>,
     /// The string window's quads, drawn again each frame while it is open.
     string_quads: Vec<UiQuad>,
     /// The clipboard of the string windows under a script (the system's is not used while a script runs).
@@ -804,6 +806,7 @@ impl App {
             book_quads: Vec::new(),
             string: None,
             string_ask: None,
+            import_ask: None,
             string_quads: Vec::new(),
             script_clipboard: String::new(),
             book_touch: None,
@@ -4627,6 +4630,7 @@ impl App {
         if gone {
             self.blueprint_ask = None;
             self.string_ask = None;
+            self.import_ask = None;
             self.end_string();
             self.end_blueprint();
             self.end_planner();
@@ -4665,6 +4669,11 @@ impl App {
     /// One answer to a save, copy, deletion or new contents. A new blueprint that a drag filled opens its window; else
     /// the open window takes it, and with no window a refused copy of the hand's library stack is given up.
     fn blueprint_answer(&mut self, ok: BlueprintOk) {
+        // The import's answer is its own, whichever window is open (see `import_answer`).
+        if string_window::take_import_answer(&mut self.import_ask, ok.q) {
+            self.import_answer(ok);
+            return;
+        }
         let filled = self.game.as_ref().is_some_and(|g| ok.new && ok.slot > 0 && g.area.into == Some(ok.slot));
         if filled {
             if let Some(game) = self.game.as_mut()
@@ -5489,10 +5498,11 @@ impl App {
         self.blueprint_send(Command::StringGet { q, slot, path });
     }
 
-    /// The string window's share of a frame: it closes with the window it lies over, and an answer (`bp_get`) for its
-    /// request opens it with the text. An answer without a text, or for another request, opens nothing, and the log says so.
+    /// The string window's share of a frame: an export closes with the window it lies over (the import stands by itself),
+    /// and an answer (`bp_get`) for its request opens it with the text. An answer without a text, or for another request,
+    /// opens nothing, and the log says so.
     fn string_frame(&mut self) {
-        if self.string.is_some() && !self.window_below() {
+        if self.string.as_ref().is_some_and(|open| !open.kind.editable()) && !self.window_below() {
             self.end_string();
         }
         let scale = self.screen_scale().map(|(size, ui_scale)| string_window::window_place(size, ui_scale).1);
@@ -5566,21 +5576,33 @@ impl App {
                 string_window::Outcome::Nothing
             }
             Input::Key(code) => {
-                let key = if code == KeyCode::Escape || self.keybinds.pressed(Control::OpenCharacter, input, mods) {
+                // An import's keys are typed, so its open-character key (an E, typed into it) doesn't close it.
+                let open_key = !open.kind.editable() && self.keybinds.pressed(Control::OpenCharacter, input, mods);
+                let key = if code == KeyCode::Escape || open_key {
                     string_window::Key::Close
                 } else if code == KeyCode::KeyC && mods.control {
                     string_window::Key::Copy
+                } else if code == KeyCode::KeyV && mods.control {
+                    string_window::Key::Paste
+                } else if matches!(code, KeyCode::Enter | KeyCode::NumpadEnter) {
+                    string_window::Key::Enter
                 } else {
                     string_window::Key::Other
                 };
-                open.key(key)
+                if key == string_window::Key::Enter && open.kind.editable() {
+                    self.string_add(&mut open, "\n");
+                    string_window::Outcome::Nothing
+                } else {
+                    open.key(key)
+                }
             }
             _ => string_window::Outcome::Nothing,
         };
         self.string_outcome(open, outcome);
     }
 
-    /// What the string window does with its outcome: it stays, copies (and stays), or closes (only it).
+    /// What the string window does with its outcome: it stays, copies or pastes (and stays), imports (and closes, unless
+    /// the text is empty), or closes (only it).
     fn string_outcome(&mut self, open: string_window::Open, outcome: string_window::Outcome) {
         match outcome {
             string_window::Outcome::Nothing => self.string = Some(open),
@@ -5588,21 +5610,138 @@ impl App {
                 self.string_copy(&open.text);
                 self.string = Some(open);
             }
+            string_window::Outcome::Paste => self.string_paste(open),
+            string_window::Outcome::Import => self.string_import(open),
             string_window::Outcome::Close => log::info!("string: closed"),
         }
     }
 
-    /// Puts the script's mouse over a part of the open string window (see `input_script::StringSpot`). Logs an error, and the
-    /// mouse stays, when the window is not open.
+    /// Adds `text` to the end of the open import's text, its characters measured in the box's font at the window's scale
+    /// (see `string_window::Open::add_text`). Logs an error, and adds nothing, while the interface isn't ready.
+    fn string_add(&mut self, open: &mut string_window::Open, text: &str) -> bool {
+        let font = self.game.as_ref().and_then(|g| g.gui_db()).and_then(string_window::text_font);
+        let (Some(ui), Some(font)) = (self.ui.as_mut(), font) else {
+            log::info!("string: error: the interface isn't ready, so nothing is typed");
+            return false;
+        };
+        let scale = open.scale();
+        open.add_text(text, |c| string_window::char_width(ui, font, scale, c))
+    }
+
+    /// Pastes the clipboard's text at the end of the import's text: the script's clipboard while a script runs, else the
+    /// system's. The window stays.
+    fn string_paste(&mut self, mut open: string_window::Open) {
+        let text = if self.script.is_some() {
+            Some(self.script_clipboard.clone())
+        } else if let Some(clipboard) = self.clipboard.as_ref() {
+            clipboard.read()
+        } else {
+            log::info!("string: error: no system clipboard, so nothing is pasted");
+            None
+        };
+        if let Some(text) = text {
+            self.string_add(&mut open, &text);
+        }
+        self.string = Some(open);
+    }
+
+    /// The import's "Import": an empty text keeps the window; a text that isn't ASCII sends nothing and shows the notice
+    /// for a bad string. Otherwise the hand goes home and the library stack takes the text, as a copy does, and the
+    /// bridge is asked with a new number (`import_ask`). The window closes in every case but an empty text.
+    fn string_import(&mut self, open: string_window::Open) {
+        match string_window::import_of(&open.text) {
+            string_window::Import::Empty => self.string = Some(open),
+            string_window::Import::Bad => {
+                log::info!("string: bad string");
+                self.bad_string_notice();
+            }
+            string_window::Import::Send(text) => {
+                log::info!("string: importing {} bytes, {}", text.len(), string_window::digest(&text));
+                let q = self.next_request();
+                self.import_ask = Some(q);
+                self.hand_home();
+                let put = self.game.as_mut().and_then(|g| g.area.begin_copy());
+                if let Some(put) = put {
+                    self.blueprint_send(put);
+                }
+                self.blueprint_send(Command::StringImport { q, text });
+            }
+        }
+    }
+
+    /// The notice that a string didn't import, at the cursor: the locale's `failed-to-import-string` without its reason
+    /// (the bridge doesn't know it).
+    fn bad_string_notice(&mut self) {
+        let text = self
+            .game
+            .as_ref()
+            .and_then(|g| g.words())
+            .map_or_else(String::new, |w| w.ui("", "failed-to-import-string").replace(": __1__", ""));
+        self.notice = Some(ui::Notice::new(text, (self.cursor.x, self.cursor.y), Instant::now()));
+    }
+
+    /// The answer to an import's request (see `blueprint_answer`). A bad string shows its notice and empties the hand,
+    /// as the bridge sends no notice for it. An import shows the localised item's "imported successfully" notice, and a
+    /// refusal shows nothing (the bridge's message does). The clip that the bridge sends after an import or a refusal
+    /// makes the hand.
+    fn import_answer(&mut self, ok: BlueprintOk) {
+        match string_window::answer_of(ok.refused, ok.bad_string) {
+            string_window::Answer::BadString => {
+                log::info!("string: bad string");
+                self.bad_string_notice();
+                if let Some(game) = self.game.as_mut() {
+                    game.area.forget();
+                }
+            }
+            string_window::Answer::Imported => {
+                log::info!("string: imported {}", ok.item);
+                let text = self.game.as_ref().and_then(|g| g.words()).map_or_else(String::new, |w| {
+                    w.ui("", "string-import-successful").replace("__1__", w.item(&ok.item))
+                });
+                self.notice = Some(ui::Notice::new(text, (self.cursor.x, self.cursor.y), Instant::now()));
+            }
+            string_window::Answer::Refused => {}
+        }
+    }
+
+    /// Opens the import window for a script (`{"string": "open-import"}`). It stands by itself, over any window that is
+    /// open. Logs an error, and opens nothing, while the interface isn't ready.
+    fn script_open_import(&mut self) {
+        let Some((size, ui_scale)) = self.screen_scale() else {
+            log::info!("script: error: the interface isn't ready, so no import window opens");
+            return;
+        };
+        let scale = string_window::window_place(size, ui_scale).1;
+        let font = self.game.as_ref().and_then(|g| g.gui_db()).and_then(string_window::text_font);
+        let (Some(ui), Some(font)) = (self.ui.as_mut(), font) else {
+            log::info!("script: error: the interface isn't ready, so no import window opens");
+            return;
+        };
+        let open = string_window::Open::new(string_window::Kind::Import, String::new(), scale, |c| {
+            string_window::char_width(ui, font, scale, c)
+        });
+        log::info!("string: opened import");
+        self.string = Some(open);
+    }
+
+    /// Puts the script's mouse over a part of the open string window (see `input_script::StringSpot`), or opens the import
+    /// window. Logs an error, and the mouse stays, when the window is not open.
     fn script_string(&mut self, spot: StringSpot) {
+        if spot == StringSpot::OpenImport {
+            self.script_open_import();
+            return;
+        }
         let Some(open) = self.string.as_ref() else {
             log::info!("script: error: no string window is open, so its part isn't under the mouse");
             return;
         };
         let Some((size, scale)) = self.screen_scale() else { return };
         let hit = match spot {
-            StringSpot::Copy => string_window::Hit::Copy,
+            StringSpot::Copy | StringSpot::Paste => string_window::Hit::Copy,
+            StringSpot::Import => string_window::Hit::Import,
+            StringSpot::Text => string_window::Hit::Text,
             StringSpot::Close => string_window::Hit::Close,
+            StringSpot::OpenImport => return,
         };
         let Some(rect) = open.part_rect(hit) else { return };
         let place = open.window(size, scale);
@@ -5988,6 +6127,7 @@ impl App {
             || self.blueprint.as_ref().is_some_and(|b| b.typing())
             || self.planner.as_ref().is_some_and(|p| p.typing())
             || self.book_typing()
+            || self.string.as_ref().is_some_and(|open| open.kind.editable())
     }
 
     /// The open dialogs' share of a mouse button, wheel or key (see [`dialog_route`]). While a dialog is open it has the
@@ -6095,9 +6235,9 @@ impl App {
         if !self.dialog_open() {
             return false;
         }
-        // The string window's text can't be typed into: its keys go to `string_take`, and not to the windows under it.
+        // The string window takes the keys: an import's text is typed into, an export's is not (its keys go to `string_take`).
         if self.string.is_some() {
-            return false;
+            return self.string_typed(code, text);
         }
         // Backspace goes to the field, and a held one repeats, as in the crafting search.
         if code == Some(KeyCode::Backspace) {
@@ -6138,6 +6278,28 @@ impl App {
             return open.typed(typed);
         }
         self.group.as_mut().is_some_and(|open| open.typed(typed))
+    }
+
+    /// The import window's share of a key press or typed text: Backspace takes the last character, and the typed characters
+    /// are added at the end. False for an export, and for a press that types nothing (Escape, Enter, Ctrl + V), which go
+    /// on to `string_take`.
+    fn string_typed(&mut self, code: Option<KeyCode>, text: Option<&str>) -> bool {
+        let Some(mut open) = self.string.take() else { return false };
+        let taken = if !open.kind.editable() {
+            false
+        } else if code == Some(KeyCode::Backspace) {
+            open.backspace();
+            true
+        } else {
+            let typed = text_field::typed_chars(text, self.modifiers).unwrap_or("");
+            let any = typed.chars().any(|c| !c.is_control());
+            if any {
+                self.string_add(&mut open, typed);
+            }
+            any
+        };
+        self.string = Some(open);
+        taken
     }
 
     /// Drops the dialogs that can't stay: when the window closed or is another vehicle's, or their section is gone. The

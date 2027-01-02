@@ -213,11 +213,17 @@ pub enum BookSpot {
     Main(u32),
 }
 
-/// The parts of an open string window a `string` step names: its "Copy" button and its close button.
+/// The parts of an open string window a `string` step names: its "Copy" button (in the import window, "Paste"), its close
+/// button, and the import window's "Import" button and text box. `OpenImport` opens the import window instead of moving
+/// the mouse.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StringSpot {
     Copy,
     Close,
+    Paste,
+    Import,
+    Text,
+    OpenImport,
 }
 
 /// The parts of an open planner window a `planner` step names: the header's close, pencil, copy, export and delete buttons, the
@@ -801,12 +807,16 @@ fn book_spot_name(spot: BookSpot) -> String {
     }
 }
 
-/// A `string` step's part: "copy" or "close".
+/// A `string` step's part: "copy", "close", "paste", "import", "text" or "open-import".
 fn string_spot(value: &Value) -> Result<StringSpot> {
     Ok(match value.as_str() {
         Some("copy") => StringSpot::Copy,
         Some("close") => StringSpot::Close,
-        _ => bail!("string needs copy or close, not {value}"),
+        Some("paste") => StringSpot::Paste,
+        Some("import") => StringSpot::Import,
+        Some("text") => StringSpot::Text,
+        Some("open-import") => StringSpot::OpenImport,
+        _ => bail!("string needs copy, close, paste, import, text or open-import, not {value}"),
     })
 }
 
@@ -815,6 +825,10 @@ fn string_spot_name(spot: StringSpot) -> &'static str {
     match spot {
         StringSpot::Copy => "copy",
         StringSpot::Close => "close",
+        StringSpot::Paste => "paste",
+        StringSpot::Import => "import",
+        StringSpot::Text => "text",
+        StringSpot::OpenImport => "open-import",
     }
 }
 
@@ -1672,7 +1686,21 @@ mod tests {
         );
         assert_eq!(Step::String(StringSpot::Copy).to_string(), "string copy");
         assert_eq!(Step::Clipboard("0eNp".into()).to_string(), "clipboard \"0eNp\"");
-        for bad in [r#"{"steps": [{"string": "paste"}]}"#, r#"{"steps": [{"clipboard": 3}]}"#] {
+        // The import window's steps.
+        let text =
+            r#"{"steps": [{"string": "open-import"}, {"string": "paste"}, {"string": "import"}, {"string": "text"}]}"#;
+        let script = Script::parse(text).unwrap();
+        assert_eq!(
+            script.steps,
+            vec![
+                Step::String(StringSpot::OpenImport),
+                Step::String(StringSpot::Paste),
+                Step::String(StringSpot::Import),
+                Step::String(StringSpot::Text),
+            ]
+        );
+        assert_eq!(Step::String(StringSpot::OpenImport).to_string(), "string open-import");
+        for bad in [r#"{"steps": [{"string": "fence"}]}"#, r#"{"steps": [{"clipboard": 3}]}"#] {
             assert!(Script::parse(bad).is_err(), "{bad}");
         }
         for bad in [

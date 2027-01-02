@@ -27,8 +27,7 @@ impl Clipboard {
         Some(Self { inner })
     }
 
-    /// The text on the clipboard, or None (and a log line) when it can't be read. The import window's Paste reads it (ST2b).
-    #[allow(dead_code)]
+    /// The text on the clipboard, or None (and a log line) when it can't be read. The import window's Paste reads it.
     pub fn read(&self) -> Option<String> {
         match self.inner.load() {
             Ok(text) => Some(text),
