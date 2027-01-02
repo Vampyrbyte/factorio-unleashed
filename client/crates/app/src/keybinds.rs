@@ -74,6 +74,8 @@ pub enum Control {
     /// Open the chest of the entity under the cursor, when it is a chest and the hand does nothing on a click (left
     /// mouse button by default).
     OpenGui,
+    /// Open the blueprint library at the shelf last shown, or close it (B by default).
+    BlueprintLibrary,
     /// Use the item in the hand: throw a capsule, or eat a fish (right mouse button by default, as mine).
     UseItem,
     /// Put the keyboard into the character window's search field (Ctrl + F by default), while the window is open.
@@ -112,7 +114,7 @@ const QUICK_BAR_NAMES: [&str; 10] = [
 
 impl Control {
     /// Every control the client uses, in the order of `DEFAULTS`.
-    pub const ALL: [Control; 56] = [
+    pub const ALL: [Control; 57] = [
         Control::MoveUp,
         Control::MoveDown,
         Control::MoveLeft,
@@ -150,6 +152,7 @@ impl Control {
         Control::RotateQuickBars,
         Control::OpenCharacter,
         Control::OpenGui,
+        Control::BlueprintLibrary,
         Control::UseItem,
         Control::FocusSearch,
         Control::ShowInfo,
@@ -211,6 +214,7 @@ impl Control {
             Control::RotateQuickBars => "rotate-active-quick-bars",
             Control::OpenCharacter => "open-character-gui",
             Control::OpenGui => "open-gui",
+            Control::BlueprintLibrary => "toggle-blueprint-library",
             Control::UseItem => "use-item",
             Control::FocusSearch => "focus-search",
             Control::ShowInfo => "show-info",
@@ -439,7 +443,7 @@ fn parse_key(name: &str) -> Option<KeyCode> {
 
 /// Factorio 2.1's default for each control, as `config.ini` writes it: (name, main, alternative).
 /// An empty alternative means none.
-const DEFAULTS: [(&str, &str, &str); 56] = [
+const DEFAULTS: [(&str, &str, &str); 57] = [
     ("move-up", "W", ""),
     ("move-down", "S", ""),
     ("move-left", "A", ""),
@@ -477,6 +481,7 @@ const DEFAULTS: [(&str, &str, &str); 56] = [
     ("rotate-active-quick-bars", "X", ""),
     ("open-character-gui", "E", ""),
     ("open-gui", "mouse-button-1", ""),
+    ("toggle-blueprint-library", "B", ""),
     ("use-item", "mouse-button-2", ""),
     ("focus-search", "CONTROL + F", ""),
     ("show-info", "ALT", ""),
@@ -937,6 +942,16 @@ mod tests {
         assert_eq!(kb.bindings(Control::CycleBlueprintBackwards), &[Binding { mods: shift, input: Input::WheelUp }]);
         assert_eq!(Control::from_name("cycle-blueprint-forwards"), Some(Control::CycleBlueprintForwards));
         assert_eq!(Control::from_name("cycle-blueprint-backwards"), Some(Control::CycleBlueprintBackwards));
+    }
+
+    #[test]
+    fn b_opens_and_closes_the_blueprint_library_by_default() {
+        let kb = Keybinds::parse("");
+        assert_eq!(
+            kb.bindings(Control::BlueprintLibrary),
+            &[Binding { mods: Mods::default(), input: key(KeyCode::KeyB) }]
+        );
+        assert_eq!(Control::from_name("toggle-blueprint-library"), Some(Control::BlueprintLibrary));
     }
 
     #[test]

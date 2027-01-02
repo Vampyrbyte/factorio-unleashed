@@ -489,6 +489,8 @@ struct App {
     window_item: Option<book_window::Followed>,
     /// The view the book window was last shown in: the next book opens in it.
     book_view: book_window::View,
+    /// The library's shelf last shown (`MY_SHELF` or `GAME_SHELF`): the library opens at it.
+    shelf: i32,
     /// The book window's quads, drawn again each frame while it is open.
     book_quads: Vec<UiQuad>,
     /// The string window (an export's text, see `string_window`), while it is open: over the window it came from.
@@ -634,6 +636,8 @@ fn book_spot_hit(open: &book_window::Open, spot: input_script::BookSpot) -> Opti
         Spot::Slots => window(Hit::View(View::Slots)),
         Spot::Page(n) => window(Hit::Place(n)),
         Spot::Main(n) => window(Hit::Main(n)),
+        Spot::MyShelf => window(Hit::Shelf(book_window::MY_SHELF)),
+        Spot::GameShelf => window(Hit::Shelf(book_window::GAME_SHELF)),
     }
 }
 
@@ -803,6 +807,7 @@ impl App {
             book_back: None,
             window_item: None,
             book_view: book_window::View::List,
+            shelf: book_window::MY_SHELF,
             book_quads: Vec::new(),
             string: None,
             string_ask: None,
@@ -2253,6 +2258,10 @@ impl App {
                 return;
             }
         }
+        // The library key comes before the windows, so that it opens the library over any of them.
+        if self.library_key(input, pressed, mods) {
+            return;
+        }
         // An open dialog (the "Set request" or the group one) has the mouse, the wheel and the keys first.
         if self.dialog_input(input, pressed, mods) {
             return;
@@ -3143,10 +3152,16 @@ impl App {
                     let scale = window.scale_factor();
                     let hit = cursor.and_then(|p| open.hit(p, size, scale));
                     open.measure(ui, gui, words);
-                    // The book's picture is its item's, which the slot holds while the window is open.
-                    let book = book_window::slot_item(&game.world.main_slots, open.slot)
-                        .and_then(|item| gui.icons.get(item.name()))
-                        .map_or(&[][..], Vec::as_slice);
+                    // The book's picture is its item's, which the slot holds while the window is open. A library's book
+                    // has no slot of its own, so it has the book item's picture.
+                    let library_item = game.planner_item(PlannerKind::Book);
+                    let book = if open.in_library() {
+                        library_item.as_ref().and_then(|item| gui.icons.get(item.name()))
+                    } else {
+                        book_window::slot_item(&game.world.main_slots, open.slot)
+                            .and_then(|item| gui.icons.get(item.name()))
+                    }
+                    .map_or(&[][..], Vec::as_slice);
                     let keys = book_window::CycleKeys::of(&self.keybinds, words);
                     book_window::draw(
                         ui,
@@ -4802,13 +4817,15 @@ impl App {
         }
     }
 
-    /// Whether the main slot `slot` holds a blueprint book (see `book_window::slot_holds_book`).
+    /// Whether the main slot `slot` holds a blueprint book (see `book_window::slot_holds_book`). A library's shelf is
+    /// always there: it is no slot of the character's.
     fn slot_is_book(&self, slot: i32) -> bool {
-        self.game.as_ref().is_some_and(|g| {
-            book_window::slot_holds_book(&g.world.main_slots, slot, |item| {
-                g.planner_kind(item) == Some(PlannerKind::Book)
+        book_window::is_shelf(slot)
+            || self.game.as_ref().is_some_and(|g| {
+                book_window::slot_holds_book(&g.world.main_slots, slot, |item| {
+                    g.planner_kind(item) == Some(PlannerKind::Book)
+                })
             })
-        })
     }
 
     /// Asks the bridge to look at the blueprint in `slot` again, so that it comes into the hand, when the hand holds the
@@ -5448,7 +5465,8 @@ impl App {
             self.book_closed();
             return;
         }
-        if self.book.is_some() && (put || touched) {
+        // A library's window is not asked for again: nothing put into the character's slots changes the library.
+        if self.book.as_ref().is_some_and(|open| !open.in_library()) && (put || touched) {
             self.book_refresh();
         }
         let Some(info) = self.game.as_mut().and_then(|g| g.book_info.take()) else { return };
@@ -6036,7 +6054,52 @@ impl App {
                 self.string_request(string_window::Kind::BookExport, open.slot, open.path.clone());
                 self.book = Some(open);
             }
+            BookOutcome::Shelf(slot) => {
+                self.shelf = slot;
+                self.book_request(book_window::BookRef { slot, path: Vec::new(), names: Vec::new() });
+                self.book = Some(open);
+            }
+            BookOutcome::Back => match open.parent_ref() {
+                Some(back) => {
+                    self.book_request(back);
+                    self.book = Some(open);
+                }
+                None => self.book_closed(),
+            },
         }
+    }
+
+    /// The blueprint library key (B by default): the library opens at the shelf last shown, or closes when it is open. It
+    /// works from the world and from the character's, a chest's, a blueprint's, a planner's and a book's window, and not
+    /// while a dialog, a picker or a field has the keyboard, nor with the map or the equipment window open. True when
+    /// the key was the library's.
+    fn library_key(&mut self, input: Input, pressed: bool, mods: Mods) -> bool {
+        if !pressed || !self.keybinds.pressed(Control::BlueprintLibrary, input, mods) {
+            return false;
+        }
+        let busy = self.request.is_some()
+            || self.group.is_some()
+            || self.picker.is_some()
+            || self.string.is_some()
+            || self.dialog_typing()
+            || self.controls.map
+            || self.equipment_grid().is_some();
+        if busy || !self.window_shown() {
+            return false;
+        }
+        if self.book.as_ref().is_some_and(book_window::Open::in_library) {
+            self.book_closed();
+        } else {
+            self.open_library();
+        }
+        true
+    }
+
+    /// Asks for the library at the shelf last shown, as a book from the inventory opens (see `book_show`). Nothing the
+    /// window came back from is kept, so that nothing leads back to a book of the inventory.
+    fn open_library(&mut self) {
+        self.book_back = None;
+        self.book_request(book_window::BookRef { slot: self.shelf, path: Vec::new(), names: Vec::new() });
     }
 
     /// A right click on a page: its own window opens, for a blueprint, a planner or a book (with the path of the page). The
@@ -6046,6 +6109,11 @@ impl App {
         let kind = self.game.as_ref().and_then(|g| g.planner_kind(&ItemId::normal(item)));
         let slot = open.slot;
         let back = open.book_ref();
+        // The library shows only its books' windows: a blueprint or a planner of it opens nothing.
+        if open.in_library() && kind != Some(PlannerKind::Book) {
+            self.book = Some(open);
+            return;
+        }
         match kind {
             Some(PlannerKind::Blueprint) => {
                 self.book_back = Some(back);

@@ -14,8 +14,8 @@ use winit::keyboard::ModifiersState;
 
 use crate::blueprint_window::{
     CONFIRM_HEIGHT, CONFIRM_WIDTH, CONTROL_COLOUR, ITEM_ICON, Place, Run, big_icon_rects, centred, confirm_place_width,
-    confirm_rects, description_lines, draw_question, fit_name, icon_in, inside, mini_button, name_font, text_in,
-    to_screen, to_window, word_colour,
+    confirm_rects, description_lines, draw_question, fit_name, icon_in, inside, mini_button, name_font, slot_strip,
+    text_in, to_screen, to_window, word_colour,
 };
 use crate::hand::{HandStack, Slot};
 use crate::inventory::{self, SlotDraw, TITLE_COLOUR};
@@ -108,6 +108,24 @@ const FORWARDS_PLACEHOLDER: &str = "__CONTROL__cycle-blueprint-forwards__";
 const BACKWARDS_PLACEHOLDER: &str = "__CONTROL__cycle-blueprint-backwards__";
 /// The width the blueprint window's big icons are scaled against (32 units, as its icons' scale reads them).
 const ICON_UNITS: f64 = 32.0;
+/// The library's shelves, by their main slots: "My blueprints" and "Game blueprints". A path leads down from a shelf as
+/// from a book's slot (see `bk_open`).
+pub const MY_SHELF: i32 = -2;
+pub const GAME_SHELF: i32 = -3;
+/// A shelf's window: the right band from y 39 to 124, with the view buttons' middle at y 56 and the places from y 137
+/// (135 in the slots). Its tabs are 37 high from y 87: "My blueprints" 100 wide from x 460, "Game blueprints" 118 wide
+/// from x 562.
+const SHELF_BAND_BOTTOM: f64 = 124.0;
+const SHELF_VIEW_MIDDLE: f64 = 56.0;
+const SHELF_PAGES_TOP: f64 = 137.0;
+const SHELF_SLOTS_TOP: f64 = 135.0;
+const SHELF_TAB_TOP: f64 = 87.0;
+const SHELF_TAB_HEIGHT: f64 = 37.0;
+const SHELF_TABS: [(i32, f64, f64); 2] = [(MY_SHELF, 460.0, 100.0), (GAME_SHELF, 562.0, 118.0)];
+/// A shelf's frame: 143 above its places (and a row's pitch each), and 99 above the character's slots (40 a row of
+/// ten), whichever is the taller, and at most the room.
+const SHELF_BASE: f64 = 143.0;
+const SHELF_SLOTS_BASE: f64 = 99.0;
 
 /// The views of the pages: a list with names, a grid of pictures with names under them, or the slots with no names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -115,6 +133,30 @@ pub enum View {
     List,
     Grid,
     Slots,
+}
+
+/// What a book window shows: a book in a main slot of the character, a book of the library (a path down from a shelf), or
+/// a shelf of the library (its records, with no path). The geometry and the clicks follow it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    Book,
+    Library,
+    Shelf,
+}
+
+/// Whether a main slot number is one of the library's shelves (see [`MY_SHELF`] and [`GAME_SHELF`]).
+pub fn is_shelf(slot: i32) -> bool {
+    slot == MY_SHELF || slot == GAME_SHELF
+}
+
+/// The words of a shelf in `[gui-blueprint-library]`: its tab's and its tooltip's key. "My blueprints" for any slot
+/// but the game's.
+fn shelf_keys(slot: i32) -> (&'static str, &'static str) {
+    if slot == GAME_SHELF {
+        ("game-blueprints-title", "game-blueprints-title-tooltip")
+    } else {
+        ("private-shelf", "private-shelf-tooltip")
+    }
 }
 
 /// What the hand holds, as the window's clicks see it: nothing, a blueprint, planner or book from a stack (`from` is its
@@ -160,6 +202,8 @@ pub enum Hit {
     Back,
     DeleteBook,
     Question,
+    /// A shelf's tab (its shelf's slot number: `MY_SHELF` or `GAME_SHELF`).
+    Shelf(i32),
 }
 
 /// What a click or key does beyond the window's own state, for the caller to act on. A page's path is the book's path
@@ -198,6 +242,11 @@ pub enum Outcome {
     Pick(u32),
     /// A view button was chosen: the caller keeps it for the next book.
     View(View),
+    /// Escape in a book of the library: the window goes back to the book above it, or to the shelf (see
+    /// [`Open::parent_ref`]).
+    Back,
+    /// A shelf's tab was chosen: the library shows that shelf (`MY_SHELF` or `GAME_SHELF`).
+    Shelf(i32),
 }
 
 /// The book window's state. `info` is the last answer (`bkw`) for `slot`, and `path` the book's path (see the module's
@@ -449,6 +498,7 @@ pub fn log_line(info: &BookPart, path: &[u32], now: bool) -> String {
 struct Frame {
     place: Place,
     view: View,
+    kind: Kind,
     height: f64,
     rows: usize,
     shown: usize,
@@ -483,6 +533,40 @@ impl Open {
     /// The lines beside the picture: the character's, the books down to this one, and this one (with its pencil).
     fn lines(&self) -> usize {
         self.path.len() + 2
+    }
+
+    /// What the window shows (see [`Kind`]): a shelf is a library's slot with no path, a library book one with a path.
+    pub fn kind(&self) -> Kind {
+        if !self.in_library() {
+            Kind::Book
+        } else if self.root() {
+            Kind::Shelf
+        } else {
+            Kind::Library
+        }
+    }
+
+    /// Whether the window is of the library, a shelf or a book of it (its slot is a shelf's).
+    pub fn in_library(&self) -> bool {
+        is_shelf(self.slot)
+    }
+
+    /// Whether the window is a shelf itself: a shelf's slot with no path.
+    pub fn root(&self) -> bool {
+        self.in_library() && self.path.is_empty()
+    }
+
+    /// The book above this one, as a reference to ask for it: a library book's parent (the shelf itself for a book of
+    /// the shelf). None for anything but a library book.
+    pub fn parent_ref(&self) -> Option<BookRef> {
+        if self.kind() != Kind::Library {
+            return None;
+        }
+        let mut path = self.path.clone();
+        path.pop();
+        let mut names = self.names.clone();
+        names.pop();
+        Some(BookRef { slot: self.slot, path, names })
     }
 
     /// The path of the page at `place`: the book's path and the place at its end.
@@ -544,14 +628,22 @@ impl Open {
     /// The frame for a screen and an interface scale: its place, its height, and its rows and scroll.
     fn frame(&self, screen: (u32, u32), ui_scale: f64) -> Frame {
         let room = (f64::from(screen.1) / ui_scale - SCREEN_RESERVE).max(0.0);
-        let height = frame_height(self.view, self.slots, self.lines(), self.places(), room);
+        let kind = self.kind();
+        let (height, shown) = if kind == Kind::Shelf {
+            let height = shelf_height(self.view, self.slots, self.places(), room);
+            (height, shelf_shown_rows(self.view, height))
+        } else {
+            let height = frame_height(self.view, self.slots, self.lines(), self.places(), room);
+            (height, shown_rows(self.view, self.lines(), height))
+        };
         let width = width_of(self.view);
         let scale = ui_scale.min(f64::from(screen.0) / width).min(f64::from(screen.1) / height);
         let rows = rows_of(self.view, self.places());
-        let shown = shown_rows(self.view, self.lines(), height).min(rows);
+        let shown = shown.min(rows);
         Frame {
             place: centred(width, height, screen, scale),
             view: self.view,
+            kind,
             height,
             rows,
             shown,
@@ -613,20 +705,31 @@ impl Open {
         if let Some(n) = (1..=self.slots).find(|n| inside(main_slot(*n), p)) {
             return Some(Hit::Main(n));
         }
-        if inside(self.pencil_rect(), p) {
+        // A library's window has no pencil and no name: its name opens nothing.
+        if frame.kind == Kind::Book && inside(self.pencil_rect(), p) {
             return Some(Hit::Pencil);
         }
-        if inside(self.name_rect(), p) {
+        if frame.kind == Kind::Book && inside(self.name_rect(), p) {
             return Some(Hit::Name);
         }
-        for (hit, from_right) in HEADER_BUTTONS {
-            if inside(button_rect(width, from_right, HEADER_MIDDLE), p) {
-                return Some(hit);
+        // A shelf has no header.
+        if frame.kind != Kind::Shelf {
+            for (hit, from_right) in HEADER_BUTTONS {
+                if inside(button_rect(width, from_right, HEADER_MIDDLE), p) {
+                    return Some(hit);
+                }
             }
         }
-        for (view, from_right) in VIEWS {
-            if inside(button_rect(width, from_right, VIEW_MIDDLE), p) {
+        for (view, _) in VIEWS {
+            if view_rect(frame.kind, width, view).is_some_and(|r| inside(r, p)) {
                 return Some(Hit::View(view));
+            }
+        }
+        if frame.kind == Kind::Shelf {
+            for (slot, _, _) in SHELF_TABS {
+                if tab_rect(slot).is_some_and(|r| inside(r, p)) {
+                    return Some(Hit::Shelf(slot));
+                }
             }
         }
         if let Some(n) = self.place_at(frame, p) {
@@ -659,10 +762,11 @@ impl Open {
         let (row, column) = self.in_view(frame, n)?;
         let row = row as f64;
         let column = column as f64;
+        let top = pages_top(frame.kind, frame.view);
         Some(match frame.view {
-            View::List => [LIST_X, PAGES_TOP + LIST_PITCH * row, PAGE, PAGE],
-            View::Grid => [LIST_X + GRID_PITCH_X * column, PAGES_TOP + GRID_PITCH_Y * row, PAGE, PAGE],
-            View::Slots => [SLOTS_X + SLOT * column, SLOTS_TOP + SLOT * row, SLOT, SLOT],
+            View::List => [LIST_X, top + LIST_PITCH * row, PAGE, PAGE],
+            View::Grid => [LIST_X + GRID_PITCH_X * column, top + GRID_PITCH_Y * row, PAGE, PAGE],
+            View::Slots => [SLOTS_X + SLOT * column, top + SLOT * row, SLOT, SLOT],
         })
     }
 
@@ -702,10 +806,8 @@ impl Open {
         let width = width_of(frame.view);
         match hit {
             Hit::Copy | Hit::Upgrade | Hit::Export | Hit::Delete => header_rect(width, hit),
-            Hit::View(view) => VIEWS
-                .iter()
-                .find(|(v, _)| *v == view)
-                .map(|(_, from_right)| button_rect(width, *from_right, VIEW_MIDDLE)),
+            Hit::View(view) => view_rect(frame.kind, width, view),
+            Hit::Shelf(slot) => tab_rect(slot),
             Hit::Main(n) => Some(main_slot(n)),
             Hit::Place(n) => self.square(&frame, n),
             _ => None,
@@ -738,10 +840,13 @@ impl Open {
     /// with nothing in it.
     pub fn tip_subject(&self, hit: Hit, words: &Words, main: &[Slot]) -> Option<Subject> {
         match hit {
+            // The library's upgrade and delete are idle: they have no tooltip.
+            Hit::Upgrade | Hit::Delete if self.in_library() => None,
             Hit::Copy => Some(Subject::Text(words.ui("gui", "copy-this").to_string())),
             Hit::Upgrade => Some(Subject::Text(words.ui("gui", "upgrade-blueprint-book-tooltip").to_string())),
             Hit::Export => Some(Subject::Text(words.ui("gui", "export-to-string").to_string())),
             Hit::Delete => Some(Subject::Text(words.ui("gui", "destroy-book").to_string())),
+            Hit::Shelf(slot) => Some(Subject::Text(words.ui("gui-blueprint-library", shelf_keys(slot).1).to_string())),
             Hit::View(view) => Some(Subject::Text(words.ui("gui-blueprint-library", view_keys(view).0).to_string())),
             Hit::Main(n) => {
                 main.get((n as usize).checked_sub(1)?)?.as_ref().map(|(item, _)| Subject::Item(item.clone()))
@@ -767,6 +872,9 @@ impl Open {
         if self.asking {
             return self.press_question(hit, button);
         }
+        if self.in_library() {
+            return self.press_library(hit, button);
+        }
         let left = button == MouseButton::Left;
         match hit {
             Some(Hit::Close) if left => Outcome::Close,
@@ -790,6 +898,29 @@ impl Open {
                 Outcome::View(view)
             }
             Some(Hit::Place(n)) => self.press_place(n, left, mods, hand),
+            _ => Outcome::Nothing,
+        }
+    }
+
+    /// A press in a window of the library (a shelf or a book of it). The close button, a main slot of the character, the
+    /// view buttons, Export and a shelf's other tab work, and a right press on a place opens it (the caller opens a book
+    /// only). Nothing else does yet: a press on a place or on Copy takes nothing, and nothing is put into the library.
+    fn press_library(&mut self, hit: Option<Hit>, button: MouseButton) -> Outcome {
+        let left = button == MouseButton::Left;
+        match hit {
+            Some(Hit::Close) if left => Outcome::Close,
+            Some(Hit::Export) if left => Outcome::Export,
+            Some(Hit::Main(n)) => Outcome::Main(n),
+            Some(Hit::View(view)) if left => {
+                self.view = view;
+                self.scroll = 0;
+                Outcome::View(view)
+            }
+            Some(Hit::Shelf(slot)) if left && slot != self.slot => Outcome::Shelf(slot),
+            Some(Hit::Place(n)) if !left => match self.page(n) {
+                Some(page) => Outcome::OpenPage(self.page_path(n), page.item.clone()),
+                None => Outcome::Nothing,
+            },
             _ => Outcome::Nothing,
         }
     }
@@ -909,6 +1040,8 @@ impl Open {
         } else if self.asking {
             self.asking = false;
             Outcome::Nothing
+        } else if self.kind() == Kind::Library {
+            Outcome::Back
         } else {
             Outcome::Close
         }
@@ -935,9 +1068,10 @@ impl Open {
         }
     }
 
-    /// The cycle keys: the active page moves on by `step`, unless the dialog or the question is up.
+    /// The cycle keys: the active page moves on by `step`, unless the dialog or the question is up, or the window is of
+    /// the library (it has no active page to change).
     pub fn cycle(&self, step: i32) -> Outcome {
-        if self.edit.is_some() || self.asking { Outcome::Nothing } else { Outcome::Page(step) }
+        if self.edit.is_some() || self.asking || self.in_library() { Outcome::Nothing } else { Outcome::Page(step) }
     }
 
     /// Whether the dialog is open, so that the keys are its text (see [`Open::typed`]).
@@ -1023,6 +1157,45 @@ pub fn frame_height(view: View, slots: u32, lines: usize, places: u32, room: f64
     planner_window::frame_height(slots).max(base_height(lines) + rows * pitch(view)).min(room)
 }
 
+/// A shelf's frame height for a view, the character's `slots` and the shelf's `places`: 99 above the slots (40 a row of
+/// ten, rounded up) or 143 above the places (a row's pitch each), whichever is the taller, and at most `room`.
+pub fn shelf_height(view: View, slots: u32, places: u32, room: f64) -> f64 {
+    let slot_rows = (slots as usize).div_ceil(SLOTS_COLUMNS) as f64;
+    let rows = rows_of(view, places) as f64;
+    (SHELF_SLOTS_BASE + SLOT * slot_rows).max(SHELF_BASE + pitch(view) * rows).min(room)
+}
+
+/// The rows of a shelf's places that fit under its base in a frame `height` high.
+fn shelf_shown_rows(view: View, height: f64) -> usize {
+    ((height - SHELF_BASE) / pitch(view)).floor().max(0.0) as usize
+}
+
+/// The top of the places: 222 in the list and the grid and 220 in the slots of a book, 137 and 135 in a shelf.
+fn pages_top(kind: Kind, view: View) -> f64 {
+    let shelf = kind == Kind::Shelf;
+    match view {
+        View::Slots if shelf => SHELF_SLOTS_TOP,
+        View::Slots => SLOTS_TOP,
+        _ if shelf => SHELF_PAGES_TOP,
+        _ => PAGES_TOP,
+    }
+}
+
+/// The middle of the view buttons: 189 in a book's window, 56 in a shelf's.
+fn view_middle(kind: Kind) -> f64 {
+    if kind == Kind::Shelf { SHELF_VIEW_MIDDLE } else { VIEW_MIDDLE }
+}
+
+/// A view button's rectangle in a window of `kind` and `width`.
+fn view_rect(kind: Kind, width: f64, view: View) -> Option<[f64; 4]> {
+    VIEWS.iter().find(|(v, _)| *v == view).map(|(_, from_right)| button_rect(width, *from_right, view_middle(kind)))
+}
+
+/// A shelf's tab rectangle, by its slot (None for another slot).
+fn tab_rect(slot: i32) -> Option<[f64; 4]> {
+    SHELF_TABS.iter().find(|(s, _, _)| *s == slot).map(|(_, x, w)| [*x, SHELF_TAB_TOP, *w, SHELF_TAB_HEIGHT])
+}
+
 /// The close button: 24 square, 36 from the window's right edge and 8 from its top, as the other windows have it.
 fn close_box(width: f64) -> [f64; 4] {
     [width - 36.0, 8.0, 24.0, 24.0]
@@ -1039,10 +1212,12 @@ fn header_rect(width: f64, hit: Hit) -> Option<[f64; 4]> {
     HEADER_BUTTONS.iter().find(|(h, _)| *h == hit).map(|(_, from_right)| button_rect(width, *from_right, HEADER_MIDDLE))
 }
 
-/// The right panel's upper rectangle, below its header band and ending at y 160 (the hint's band is below it).
+/// The right panel's upper rectangle, below its header band and ending at y 160 (the hint's band is below it). A shelf's
+/// right side is its band only, ending at y 124.
 fn right_panel(frame: &Frame) -> [f64; 4] {
     let width = width_of(frame.view);
-    [RIGHT_X, PANEL_TOP, width - RIGHT_X - RIGHT_MARGIN, PANEL_END - PANEL_TOP]
+    let bottom = if frame.kind == Kind::Shelf { SHELF_BAND_BOTTOM } else { PANEL_END };
+    [RIGHT_X, PANEL_TOP, width - RIGHT_X - RIGHT_MARGIN, bottom - PANEL_TOP]
 }
 
 /// The hint's band, the header band's look, over the right panel's width.
@@ -1278,17 +1453,16 @@ impl<'a> Paint<'a, '_> {
     ) {
         let gui = self.gui;
         let s = self.place.1;
+        let kind = frame.kind;
         let width = width_of(frame.view);
         let window = self.screen([0.0, 0.0, width, frame.height]);
-        inventory::frame(
-            self.ui,
-            self.out,
-            gui,
-            window,
-            &[self.screen(left_panel(frame)), self.screen(right_panel(frame))],
-            s,
-        );
-        let title = self.words.ui("gui-blueprint-library", "blueprint-book").to_string();
+        let left = self.screen(left_panel(frame));
+        let right = self.screen(right_panel(frame));
+        // A shelf's right side is the dark band, drawn below; the other windows frame both panels.
+        let panels: &[[f64; 4]] = if kind == Kind::Shelf { &[left] } else { &[left, right] };
+        inventory::frame(self.ui, self.out, gui, window, panels, s);
+        let title_key = if kind == Kind::Book { "blueprint-book" } else { "title" };
+        let title = self.words.ui("gui-blueprint-library", title_key).to_string();
         if let Some(font) = gui.fonts.get("heading-1") {
             let at = [window[0] + 12.0 * s, window[1] + inventory::TITLE_MIDDLE * s];
             inventory::label(self.ui, self.renderer, self.out, font, at, &title, TITLE_COLOUR, s);
@@ -1297,18 +1471,57 @@ impl<'a> Paint<'a, '_> {
         inventory::close_button(self.ui, self.out, gui, &mut self.glow, close, self.hit == Some(Hit::Close), s);
         if let Some(frame_style) = gui.frames.get("subheader_frame") {
             self.plain(&frame_style.look, [LEFT_X, PANEL_TOP, LEFT_WIDTH, HEADER]);
-            self.plain(&frame_style.look, [RIGHT_X, PANEL_TOP, width - RIGHT_X - RIGHT_MARGIN, HEADER]);
+            if kind != Kind::Shelf {
+                self.plain(&frame_style.look, [RIGHT_X, PANEL_TOP, width - RIGHT_X - RIGHT_MARGIN, HEADER]);
+            }
         }
         let character = self.words.ui("gui", "character").to_string();
         self.heading([CHARACTER_X, CHARACTER_MIDDLE], &character);
         self.main_slots(open, main, stack);
-        self.header(width, &title);
-        self.picture(open, book);
-        if let Some(frame_style) = gui.frames.get("subheader_frame") {
-            self.plain(&frame_style.look, hint_band(frame));
+        if kind == Kind::Shelf {
+            slot_strip(self.ui, self.out, gui, self.place, right_panel(frame));
+            self.tabs(open);
+        } else {
+            self.header(kind, width, &title);
+            self.picture(open, book);
         }
-        self.hint(open, width, keys);
+        if kind == Kind::Book {
+            if let Some(frame_style) = gui.frames.get("subheader_frame") {
+                self.plain(&frame_style.look, hint_band(frame));
+            }
+            self.hint(width, keys);
+        }
+        self.views(open, frame);
         self.places(open, frame);
+    }
+
+    /// A shelf's two tabs on its band: the shelf shown selected, the other hovered or plain.
+    fn tabs(&mut self, open: &Open) {
+        let gui = self.gui;
+        let words = self.words;
+        let Some(style) = gui.buttons.get("tab") else { return };
+        for (slot, _, _) in SHELF_TABS {
+            let Some(rect) = tab_rect(slot) else { continue };
+            let current = open.slot == slot;
+            let hovered = self.hit == Some(Hit::Shelf(slot));
+            let look = if current {
+                &style.selected
+            } else if hovered {
+                &style.hovered
+            } else {
+                &style.normal
+            };
+            self.plain(look, rect);
+            if let Some(font) = gui.fonts.get(&style.font) {
+                let colour = if current {
+                    style.font_colours.selected.unwrap_or(WHITE)
+                } else {
+                    word_colour(&style.font_colours, false, hovered)
+                };
+                let at = [rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0];
+                self.text(font, at, Align::Centre, colour, words.ui("gui-blueprint-library", shelf_keys(slot).0));
+            }
+        }
     }
 
     /// The character's main slots: the stacks as the character's window shows them, the held stack's slot as it does.
@@ -1327,8 +1540,8 @@ impl<'a> Paint<'a, '_> {
         }
     }
 
-    /// The header band: its title and the four buttons (upgrade drawn idle).
-    fn header(&mut self, width: f64, title: &str) {
+    /// The header band: its title and the four buttons (upgrade drawn idle, and delete too in the library).
+    fn header(&mut self, kind: Kind, width: f64, title: &str) {
         let gui = self.gui;
         let title_at = [CONTENT_X, HEADER_MIDDLE];
         if let Some((font, size)) = name_font(gui) {
@@ -1340,6 +1553,7 @@ impl<'a> Paint<'a, '_> {
         }
         for (hit, _) in HEADER_BUTTONS {
             let (style_name, picture, idle) = header_look(hit);
+            let idle = idle || (kind != Kind::Book && hit == Hit::Delete);
             let Some(style) = gui.buttons.get(style_name) else { continue };
             let rect = header_rect(width, hit).unwrap_or([0.0; 4]);
             let hovered = self.hit == Some(hit);
@@ -1374,9 +1588,14 @@ impl<'a> Paint<'a, '_> {
                 self.ui.icon(self.out, layers, [at[0], at[1]], s * rect[2] / ICON_UNITS, 1.0);
             }
         }
-        let character = format!("{}: {}", self.words.ui("gui", "inventory"), self.words.ui("gui", "character"));
+        // A library's book has its shelf's word where a book of the character has "Inventory: Character".
+        let first = if open.kind() == Kind::Book {
+            format!("{}: {}", self.words.ui("gui", "inventory"), self.words.ui("gui", "character"))
+        } else {
+            self.words.ui("gui-blueprint-library", shelf_keys(open.slot).0).to_string()
+        };
         let unnamed = self.words.ui("gui-blueprint-book", "unnamed-blueprint-book").to_string();
-        let mut lines: Vec<(String, bool)> = vec![(character, false)];
+        let mut lines: Vec<(String, bool)> = vec![(first, false)];
         lines.extend((0..open.path.len()).map(|i| {
             let name = open.names.get(i).map_or("", String::as_str);
             (if name.is_empty() { unnamed.clone() } else { name.to_string() }, false)
@@ -1390,6 +1609,10 @@ impl<'a> Paint<'a, '_> {
             let colour = if *is_last { TITLE_COLOUR } else { WHITE };
             self.text(font, at, Align::Left, colour, text);
         }
+        // A library's book has no pencil: its name opens nothing.
+        if open.kind() != Kind::Book {
+            return;
+        }
         if let Some(style) = mini_button(gui) {
             self.plain(&style.normal, open.pencil_rect());
         }
@@ -1399,8 +1622,8 @@ impl<'a> Paint<'a, '_> {
         }
     }
 
-    /// The hint's line and the three view buttons, the chosen one selected.
-    fn hint(&mut self, open: &Open, width: f64, keys: &CycleKeys) {
+    /// The hint's line of a book's window: the two cycle keys, before the view buttons.
+    fn hint(&mut self, width: f64, keys: &CycleKeys) {
         let gui = self.gui;
         if let Some(font) = gui.fonts.get("default") {
             let long = self.words.ui("gui-blueprint-book", "scroll-to-change-active");
@@ -1417,8 +1640,14 @@ impl<'a> Paint<'a, '_> {
                 x += f64::from(self.ui.text_width(font, font.size, &run.text));
             }
         }
-        for (view, from_right) in VIEWS {
-            let rect = button_rect(width, from_right, VIEW_MIDDLE);
+    }
+
+    /// The three view buttons, the chosen one selected, in the window's kind's place.
+    fn views(&mut self, open: &Open, frame: &Frame) {
+        let gui = self.gui;
+        let width = width_of(frame.view);
+        for (view, _) in VIEWS {
+            let Some(rect) = view_rect(frame.kind, width, view) else { continue };
             let hovered = self.hit == Some(Hit::View(view));
             let Some(style) = gui.buttons.get("tool_button") else { continue };
             let look = if open.view == view {
@@ -2513,5 +2742,181 @@ mod tests {
         assert_eq!(rows_of(View::Slots, 11), 2);
         assert_eq!(rows_of(View::List, 4), 4);
         assert_eq!(shown_rows(View::Grid, 2, 459.0), 2, "the planners' 459 has room for two grid rows");
+    }
+
+    /// A shelf of the library (`slot`, no path) with `n` records, in `view`, and the character's `slots`.
+    fn shelf(slot: i32, n: u32, view: View, slots: u32) -> Open {
+        let pages = (1..=n).map(|p| page(p, "blueprint", "")).collect();
+        let mut info = book(pages, n, 0);
+        info.slot = slot;
+        info.name = String::new();
+        Open::new(info, Vec::new(), Vec::new(), slots, view)
+    }
+
+    /// A book of the library: a book of shelf `MY_SHELF` at `path`, with `n` pages, in the list view.
+    fn library_book(path: Vec<u32>, names: Vec<String>) -> Open {
+        let pages = (1..=3).map(|p| page(p, "iron-plate", "")).collect();
+        let mut info = book(pages, 3, 1);
+        info.slot = MY_SHELF;
+        Open::new(info, path, names, 90, View::List)
+    }
+
+    #[test]
+    fn the_library_shelves_and_a_book_of_the_library_are_told_apart() {
+        assert!(is_shelf(MY_SHELF) && is_shelf(GAME_SHELF) && !is_shelf(2) && !is_shelf(0));
+        assert_eq!(shelf(MY_SHELF, 2, View::List, 80).kind(), Kind::Shelf);
+        assert_eq!(library_book(vec![1], vec![String::new()]).kind(), Kind::Library);
+        assert_eq!(open(View::List).kind(), Kind::Book);
+        assert!(shelf(GAME_SHELF, 0, View::List, 80).root());
+        assert!(!library_book(vec![1], vec![String::new()]).root());
+        assert!(is_own_slot(2, 2) && !is_own_slot(1, MY_SHELF), "no main slot is a shelf's own");
+    }
+
+    #[test]
+    fn the_shelf_heights_follow_the_slots_and_the_records() {
+        // Eighty slots (eight rows of ten) with two records: 419; three records: 511; ninety slots: 459.
+        assert_eq!(shelf(MY_SHELF, 2, View::List, 80).window(SCREEN, 1.0).0[3], 419.0);
+        assert_eq!(shelf(MY_SHELF, 3, View::List, 80).window(SCREEN, 1.0).0[3], 511.0);
+        assert_eq!(shelf(MY_SHELF, 2, View::List, 90).window(SCREEN, 1.0).0[3], 459.0);
+        assert_eq!(shelf(MY_SHELF, 2, View::List, 80).window(SCREEN, 1.0).0[2], 984.0);
+        assert_eq!(shelf(MY_SHELF, 2, View::Slots, 80).window(SCREEN, 1.0).0[2], 884.0);
+    }
+
+    #[test]
+    fn a_shelf_has_its_tabs_the_views_and_its_places_and_no_header() {
+        let list = shelf(MY_SHELF, 2, View::List, 80);
+        assert_eq!(hit_at(&list, [500.0, 100.0]), Some(Hit::Shelf(MY_SHELF)), "My blueprints");
+        assert_eq!(hit_at(&list, [600.0, 100.0]), Some(Hit::Shelf(GAME_SHELF)), "Game blueprints");
+        assert_eq!(hit_at(&list, [700.0, 100.0]), Some(Hit::Panel), "the band beside the tabs");
+        assert_eq!(hit_at(&list, centre(button_rect(WIDTH, 83.0, 56.0))), Some(Hit::View(View::List)));
+        assert_eq!(hit_at(&list, centre(button_rect(WIDTH, 50.0, 56.0))), Some(Hit::View(View::Grid)));
+        assert_eq!(hit_at(&list, centre(button_rect(WIDTH, 18.0, 56.0))), Some(Hit::View(View::Slots)));
+        assert_eq!(hit_at(&list, centre(button_rect(WIDTH, 115.0, 57.0))), Some(Hit::Panel), "no copy button");
+        assert_eq!(hit_at(&list, centre(close_box(WIDTH))), Some(Hit::Close));
+        assert_eq!(hit_at(&list, [470.0, 147.0]), Some(Hit::Place(1)));
+        assert_eq!(hit_at(&list, [470.0, 147.0 + 92.0]), Some(Hit::Place(2)));
+        assert_eq!(
+            hit_at(&list, [470.0, 147.0 + 92.0 * 2.0]),
+            Some(Hit::Place(3)),
+            "the empty place after the records"
+        );
+        assert_eq!(hit_at(&list, [470.0, 130.0]), None, "between the band and the places, nothing");
+        let grid = shelf(MY_SHELF, 2, View::Grid, 80);
+        assert_eq!(hit_at(&grid, [461.0 + 84.0 + 10.0, 147.0]), Some(Hit::Place(2)));
+        let slots = shelf(MY_SHELF, 2, View::Slots, 80);
+        assert_eq!(hit_at(&slots, [460.0 + 40.0 + 5.0, 135.0 + 5.0]), Some(Hit::Place(2)));
+        assert_eq!(hit_at(&slots, [460.0 + 5.0, 125.0]), None, "the slots begin at 135");
+    }
+
+    #[test]
+    fn a_book_of_the_library_has_no_pencil_and_its_name_opens_nothing() {
+        let mut book = library_book(vec![1], vec![String::new()]);
+        // Measured as a book's name is, so that its rectangle is there to be hit.
+        book.name_w = 100.0;
+        assert_eq!(hit_at(&book, centre(button_rect(WIDTH, 115.0, 57.0))), Some(Hit::Copy));
+        assert_eq!(hit_at(&book, centre(button_rect(WIDTH, 50.0, 57.0))), Some(Hit::Export));
+        assert_eq!(hit_at(&book, centre(button_rect(WIDTH, 83.0, 189.0))), Some(Hit::View(View::List)));
+        assert_eq!(hit_at(&book, centre(book.name_rect())), Some(Hit::Panel), "the name is a line's text");
+        assert_eq!(hit_at(&book, centre(book.pencil_rect())), Some(Hit::Panel), "and its pencil is none");
+        assert_eq!(hit_at(&book, [470.0, 240.0]), Some(Hit::Place(1)));
+    }
+
+    #[test]
+    fn a_library_window_takes_no_put_delete_label_or_page_from_a_click() {
+        let mut book = library_book(vec![1], vec![String::new()]);
+        let mut shelf = shelf(MY_SHELF, 2, View::List, 80);
+        for open in [&mut book, &mut shelf] {
+            for hand in [HandItem::Empty, HandItem::Planner(-1), HandItem::Planner(3), HandItem::Other] {
+                assert_eq!(open.press(Some(Hit::Place(1)), MouseButton::Left, none(), hand), Outcome::Nothing);
+                assert_eq!(open.press(Some(Hit::Place(1)), MouseButton::Left, shift(), hand), Outcome::Nothing);
+                assert_eq!(open.press(Some(Hit::Place(1)), MouseButton::Left, ctrl(), hand), Outcome::Nothing);
+            }
+            assert_eq!(open.press(Some(Hit::Copy), MouseButton::Left, none(), HandItem::Empty), Outcome::Nothing);
+            assert_eq!(open.press(Some(Hit::Delete), MouseButton::Left, none(), HandItem::Empty), Outcome::Nothing);
+            assert!(!open.asking, "the delete question is not asked");
+            assert_eq!(open.press(Some(Hit::Upgrade), MouseButton::Left, none(), HandItem::Empty), Outcome::Nothing);
+            assert_eq!(open.press(Some(Hit::Pencil), MouseButton::Left, none(), HandItem::Empty), Outcome::Nothing);
+            assert!(open.edit.is_none(), "the dialog is not opened");
+        }
+    }
+
+    #[test]
+    fn a_library_window_opens_a_page_with_a_right_click_and_exports_it() {
+        let mut book = library_book(vec![1], vec![String::new()]);
+        assert_eq!(
+            book.press(Some(Hit::Place(2)), MouseButton::Right, none(), HandItem::Empty),
+            Outcome::OpenPage(vec![1, 2], "iron-plate".into())
+        );
+        assert_eq!(book.press(Some(Hit::Place(4)), MouseButton::Right, none(), HandItem::Empty), Outcome::Nothing);
+        assert_eq!(book.press(Some(Hit::Export), MouseButton::Left, none(), HandItem::Empty), Outcome::Export);
+        assert_eq!(book.press(Some(Hit::Close), MouseButton::Left, none(), HandItem::Empty), Outcome::Close);
+        let mut shelf = shelf(MY_SHELF, 2, View::List, 80);
+        assert_eq!(
+            shelf.press(Some(Hit::Place(1)), MouseButton::Right, none(), HandItem::Empty),
+            Outcome::OpenPage(vec![1], "blueprint".into()),
+            "the caller decides by the page's kind"
+        );
+    }
+
+    #[test]
+    fn a_shelf_tab_chooses_the_other_shelf_and_the_views_change_in_the_library() {
+        let mut shelf = shelf(MY_SHELF, 2, View::List, 80);
+        assert_eq!(
+            shelf.press(Some(Hit::Shelf(GAME_SHELF)), MouseButton::Left, none(), HandItem::Empty),
+            Outcome::Shelf(GAME_SHELF)
+        );
+        assert_eq!(
+            shelf.press(Some(Hit::Shelf(MY_SHELF)), MouseButton::Left, none(), HandItem::Empty),
+            Outcome::Nothing
+        );
+        assert_eq!(
+            shelf.press(Some(Hit::Shelf(GAME_SHELF)), MouseButton::Right, none(), HandItem::Empty),
+            Outcome::Nothing
+        );
+        assert_eq!(
+            shelf.press(Some(Hit::View(View::Grid)), MouseButton::Left, none(), HandItem::Empty),
+            Outcome::View(View::Grid)
+        );
+        assert_eq!(shelf.view, View::Grid);
+        // A book's window has no tabs: a tab is hit only in a shelf.
+        assert_eq!(hit_at(&open(View::List), [500.0, 100.0]), Some(Hit::Panel));
+    }
+
+    #[test]
+    fn escape_goes_back_in_a_library_book_and_closes_a_shelf_or_a_book() {
+        let mut deep = library_book(vec![1, 2], vec!["A".into(), "B".into()]);
+        assert_eq!(deep.escape(), Outcome::Back);
+        assert_eq!(library_book(vec![1], vec![String::new()]).escape(), Outcome::Back);
+        assert_eq!(shelf(MY_SHELF, 2, View::List, 80).escape(), Outcome::Close);
+        assert_eq!(open(View::List).escape(), Outcome::Close);
+        deep.asking = true;
+        assert_eq!(deep.escape(), Outcome::Nothing, "the question goes back first");
+    }
+
+    #[test]
+    fn a_library_book_goes_back_to_the_book_above_and_the_shelf_goes_back_to_none() {
+        let deep = library_book(vec![1, 2], vec!["A".into(), "B".into()]);
+        assert_eq!(
+            deep.parent_ref(),
+            Some(BookRef { slot: MY_SHELF, path: vec![1], names: vec!["A".into()] }),
+            "the book above, with its own name above it"
+        );
+        let first = library_book(vec![1], vec![String::new()]);
+        assert_eq!(first.parent_ref(), Some(BookRef { slot: MY_SHELF, path: Vec::new(), names: Vec::new() }));
+        assert_eq!(shelf(MY_SHELF, 2, View::List, 80).parent_ref(), None);
+        assert_eq!(open(View::List).parent_ref(), None);
+    }
+
+    #[test]
+    fn a_library_book_has_no_cycle_and_a_shelf_has_no_page_to_cycle() {
+        assert_eq!(library_book(vec![1], vec![String::new()]).cycle(1), Outcome::Nothing);
+        assert_eq!(shelf(MY_SHELF, 2, View::List, 80).cycle(-1), Outcome::Nothing);
+        assert_eq!(open(View::List).cycle(1), Outcome::Page(1));
+    }
+
+    #[test]
+    fn a_library_window_gives_no_command_of_its_own_and_has_its_tabs_in_the_shelf_only() {
+        assert_eq!(command(&Outcome::Shelf(GAME_SHELF), 5, MY_SHELF, &[]), None);
+        assert_eq!(command(&Outcome::Back, 5, MY_SHELF, &[1]), None);
     }
 }

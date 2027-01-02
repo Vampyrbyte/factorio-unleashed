@@ -192,8 +192,9 @@ pub enum BlueprintSpot {
 }
 
 /// The parts of an open blueprint book window a `book` step names: the header's close, pencil, copy, export and delete buttons, the
-/// view buttons, the name of the last line, the delete question's back button, the dialog's name, text and confirm, and
-/// the numbered parts: the dialog's icon N (1 to 4), the page N and the character's main slot N (from 1).
+/// view buttons, the name of the last line, the delete question's back button, the dialog's name, text and confirm, the
+/// library's two shelves' tabs ("my-shelf" and "game-shelf"), and the numbered parts: the dialog's icon N (1 to 4), the
+/// page N and the character's main slot N (from 1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BookSpot {
     Close,
@@ -208,6 +209,8 @@ pub enum BookSpot {
     Slots,
     Name,
     Text,
+    MyShelf,
+    GameShelf,
     Icon(u32),
     Page(u32),
     Main(u32),
@@ -750,8 +753,8 @@ fn planner_spot_name(spot: PlannerSpot) -> String {
     }
 }
 
-/// A `book` step's part: a word ("close", "pencil", "copy", "export", "delete", "back", "confirm", "list", "grid", "slots", "name" or
-/// "text"), or a pair `["word", N]`: "icon" with 1 to 4, and "page" and "main" with a number from 1.
+/// A `book` step's part: a word ("close", "pencil", "copy", "export", "delete", "back", "confirm", "list", "grid", "slots", "name",
+/// "text", "my-shelf" or "game-shelf"), or a pair `["word", N]`: "icon" with 1 to 4, and "page" and "main" with a number from 1.
 fn book_spot(value: &Value) -> Result<BookSpot> {
     let (word, number) = match value {
         Value::String(word) => (word.as_str(), None),
@@ -776,12 +779,14 @@ fn book_spot(value: &Value) -> Result<BookSpot> {
         ("slots", None) => BookSpot::Slots,
         ("name", None) => BookSpot::Name,
         ("text", None) => BookSpot::Text,
+        ("my-shelf", None) => BookSpot::MyShelf,
+        ("game-shelf", None) => BookSpot::GameShelf,
         ("icon", Some(n)) if (1..=4).contains(&n) => BookSpot::Icon(n as u32),
         ("page", Some(n)) if n >= 1 => BookSpot::Page(n as u32),
         ("main", Some(n)) if n >= 1 => BookSpot::Main(n as u32),
         _ => bail!(
-            "book needs close, pencil, copy, export, delete, back, confirm, list, grid, slots, name or text, or [\"icon\", 1 to 4], \
-             [\"page\", N] or [\"main\", N]"
+            "book needs close, pencil, copy, export, delete, back, confirm, list, grid, slots, name, text, my-shelf or \
+             game-shelf, or [\"icon\", 1 to 4], [\"page\", N] or [\"main\", N]"
         ),
     })
 }
@@ -801,6 +806,8 @@ fn book_spot_name(spot: BookSpot) -> String {
         BookSpot::Slots => "slots".into(),
         BookSpot::Name => "name".into(),
         BookSpot::Text => "text".into(),
+        BookSpot::MyShelf => "my-shelf".into(),
+        BookSpot::GameShelf => "game-shelf".into(),
         BookSpot::Icon(n) => format!("icon {n}"),
         BookSpot::Page(n) => format!("page {n}"),
         BookSpot::Main(n) => format!("main {n}"),
