@@ -934,6 +934,26 @@ impl AltMachine {
     }
 }
 
+/// One chunk's chart (`chart`), the answer to `Command::Map`: the chunk, its surface (`si`) and what the answer says.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Chart {
+    pub cx: i32,
+    pub cy: i32,
+    pub surface: u32,
+    pub part: ChartPart,
+}
+
+/// What a chunk's chart answer says.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ChartPart {
+    /// Not charted (`n` 0): the client forgets the chunk.
+    Uncharted,
+    /// The chart is the one the client holds under `stamp` (`same`); `visible` is whether the chunk is seen now.
+    Same { stamp: u64, visible: bool },
+    /// A new picture (`z`, base64 of a zlib stream, see `chart::unpack`) under `stamp` (`st`).
+    Picture { stamp: u64, visible: bool, packed: String },
+}
+
 #[derive(Debug, Clone)]
 pub enum ServerMsg {
     Welcome(Welcome),
@@ -1130,6 +1150,8 @@ pub enum ServerMsg {
     /// `plw`: a planner window's contents, the answer to `pl_open` and to every `pl_set` (see [`PlannerInfo`]).
     /// Boxed: it is large.
     PlannerInfo(Box<PlannerInfo>),
+    /// `chart`: the game's own chart of one chunk, the answer to `Command::Map` (see [`Chart`]).
+    Chart(Chart),
     /// A message type the client doesn't handle yet.
     Other(String),
 }
@@ -1527,6 +1549,7 @@ pub fn parse_value(v: Value) -> Result<Envelope> {
             "bp_ok" => ServerMsg::BlueprintOk(blueprint_ok(&v)),
             "bp" => ServerMsg::BlueprintString(Box::new(blueprint_string(&v))),
             "plw" => ServerMsg::PlannerInfo(Box::new(planner_info(&v))),
+            "chart" => chart(&v)?,
             _ => ServerMsg::Other(t.clone()),
         })
     };
@@ -2531,6 +2554,32 @@ fn pole_wires(v: &Value) -> Result<ServerMsg> {
     Ok(ServerMsg::PoleWires { id: int("i")? as u32, x: int("x")?, y: int("y")?, units })
 }
 
+/// `chart`: `cx`, `cy` and `si` (the surface) are required. `n` 0 is an uncharted chunk; `same` (the stamp the client
+/// holds) an unchanged one; otherwise `n` 32, `z` (the packed picture) and `st` (its stamp) are required. `v` 1 means
+/// the chunk is seen now. A palette picture (`pal`) isn't the map's: it is an error, as is anything else malformed.
+fn chart(v: &Value) -> Result<ServerMsg> {
+    let int = |k: &str| v.get(k).and_then(Value::as_i64).with_context(|| format!("chart: no `{k}`"));
+    if v.get("pal").is_some() {
+        anyhow::bail!("chart: a palette picture is not the map's");
+    }
+    let part = if let Some(stamp) = v.get("same") {
+        ChartPart::Same { stamp: stamp.as_u64().context("chart: `same` is not a stamp")?, visible: visible(v) }
+    } else if int("n")? == 0 {
+        ChartPart::Uncharted
+    } else {
+        anyhow::ensure!(int("n")? == 32, "chart: a picture is 32 tiles wide");
+        let packed = v.get("z").and_then(Value::as_str).context("chart: no `z`")?.to_owned();
+        let stamp = v.get("st").and_then(Value::as_u64).context("chart: no `st`")?;
+        ChartPart::Picture { stamp, visible: visible(v), packed }
+    };
+    Ok(ServerMsg::Chart(Chart { cx: int("cx")? as i32, cy: int("cy")? as i32, surface: int("si")? as u32, part }))
+}
+
+/// Whether a `chart` says its chunk is seen now (`v` 1).
+fn visible(v: &Value) -> bool {
+    v.get("v").and_then(Value::as_u64) == Some(1)
+}
+
 /// `pq`: `l`: `[[proto id, quality, wire reach, supply area], ...]`. A row short of a field is left out.
 fn pole_qualities(v: &Value) -> Vec<PoleQuality> {
     array(v, "l")
@@ -3053,6 +3102,29 @@ mod tests {
         let env = parse_line(r#"{"t":"pwr","i":6,"x":0,"y":0,"w":[]}"#).unwrap();
         let ServerMsg::PoleWires { units, .. } = env.msg else { panic!("not pole wires") };
         assert!(units.is_empty());
+    }
+
+    #[test]
+    fn chart_says_a_picture_uncharted_or_the_same_stamp() {
+        let pic = r#"{"t":"chart","cx":-2,"cy":5,"si":1,"n":32,"z":"eJw=","v":1,"st":99}"#;
+        let ServerMsg::Chart(c) = parse_line(pic).unwrap().msg else { panic!("not a chart") };
+        assert_eq!((c.cx, c.cy, c.surface), (-2, 5, 1));
+        assert_eq!(c.part, ChartPart::Picture { stamp: 99, visible: true, packed: "eJw=".into() });
+
+        let same = r#"{"t":"chart","cx":0,"cy":0,"si":1,"same":99,"v":0}"#;
+        let ServerMsg::Chart(c) = parse_line(same).unwrap().msg else { panic!("not a chart") };
+        assert_eq!(c.part, ChartPart::Same { stamp: 99, visible: false });
+
+        let none = r#"{"t":"chart","cx":0,"cy":0,"si":1,"n":0}"#;
+        let ServerMsg::Chart(c) = parse_line(none).unwrap().msg else { panic!("not a chart") };
+        assert_eq!(c.part, ChartPart::Uncharted);
+    }
+
+    #[test]
+    fn chart_with_a_palette_or_no_picture_is_an_error() {
+        assert!(parse_line(r#"{"t":"chart","cx":0,"cy":0,"si":1,"n":32,"pal":"x","px":"y","st":1}"#).is_err());
+        assert!(parse_line(r#"{"t":"chart","cx":0,"cy":0,"si":1,"n":32,"st":1}"#).is_err(), "no z");
+        assert!(parse_line(r#"{"t":"chart","cx":0,"cy":0,"n":0}"#).is_err(), "no si");
     }
 
     #[test]

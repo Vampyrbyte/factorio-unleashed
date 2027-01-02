@@ -820,6 +820,7 @@ impl World {
             | ServerMsg::BlueprintOk(_)
             | ServerMsg::BlueprintString(_)
             | ServerMsg::PlannerInfo(_)
+            | ServerMsg::Chart(_)
             | ServerMsg::Other(_) => {}
         }
     }

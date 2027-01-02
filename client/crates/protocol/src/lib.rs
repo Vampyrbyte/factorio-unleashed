@@ -119,6 +119,15 @@ pub enum Command {
         y: f64,
         radius: f64,
     },
+    /// Ask for the game's own chart of the chunks `cx1..=cx2`, `cy1..=cy2` (`map`, at `res` 1). `have` holds the
+    /// stamps of the charts the client holds, `(cx, cy, stamp)`; the bridge answers `same` for an unchanged one.
+    Map {
+        cx1: i32,
+        cy1: i32,
+        cx2: i32,
+        cy2: i32,
+        have: Vec<(i32, i32, u64)>,
+    },
     /// Ask the bridge to read these belt lanes again (`bre`), when a drift check disagrees.
     /// Not resent after a new session: the lanes it names belong to the old one.
     Reread {
@@ -1067,6 +1076,7 @@ impl Session {
             | Command::Flip { .. }
             | Command::Build { .. }
             | Command::PoleWires { .. }
+            | Command::Map { .. }
             | Command::Fast { .. }
             | Command::Drop { .. }
             | Command::Throw { .. }
@@ -1551,6 +1561,13 @@ fn command_json(c: &Command) -> Vec<Value> {
             m
         }
         Command::Repair { target: None, .. } => json!({"t": "repair"}),
+        Command::Map { cx1, cy1, cx2, cy2, have } => {
+            let mut m = json!({"t": "map", "cx1": cx1, "cy1": cy1, "cx2": cx2, "cy2": cy2, "res": 1});
+            if !have.is_empty() {
+                m["h"] = json!(have.iter().map(|&(cx, cy, stamp)| json!([cx, cy, stamp])).collect::<Vec<_>>());
+            }
+            m
+        }
         Command::Undo { id } => json!({"t": "undo", "h": id}),
         Command::Redo { id } => json!({"t": "redo", "h": id}),
         Command::LayFloor { item, x, y, n, turned, slot } => {
@@ -1959,6 +1976,17 @@ mod tests {
         };
         assert_eq!(command_json(&build(3))[0]["a"], 3);
         assert!(command_json(&build(0))[0].get("a").is_none());
+    }
+
+    #[test]
+    fn map_asks_for_chunks_with_the_stamps_held() {
+        let ask = Command::Map { cx1: -2, cy1: 0, cx2: 3, cy2: 1, have: vec![(1, 0, 77)] };
+        assert_eq!(
+            command_json(&ask),
+            [json!({"t": "map", "cx1": -2, "cy1": 0, "cx2": 3, "cy2": 1, "res": 1, "h": [[1, 0, 77]]})]
+        );
+        let bare = Command::Map { cx1: 0, cy1: 0, cx2: 0, cy2: 0, have: vec![] };
+        assert!(command_json(&bare)[0].get("h").is_none(), "h is left out when empty");
     }
 
     #[test]

@@ -12,6 +12,9 @@ mod belts;
 mod blueprint_window;
 mod book_window;
 mod camera;
+// MC1c uses the charts and the asker.
+#[allow(dead_code)]
+mod chart;
 mod chest;
 mod chooser;
 mod clipboard;
