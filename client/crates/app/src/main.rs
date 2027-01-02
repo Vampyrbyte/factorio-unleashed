@@ -2718,6 +2718,11 @@ impl App {
     /// what the hand held goes home, and the library stack is held for a copy of a record. The answer is kept in
     /// `book_new_q` (see `blueprint_answer`).
     fn book_new(&mut self, item: &str) {
+        // One at a time: a refusal is known by its number, and the hand must end as the library stack does.
+        if self.book_new_q.is_some() {
+            log::info!("book: the last new book isn't answered yet");
+            return;
+        }
         self.hand_home();
         let put = self.game.as_mut().and_then(|g| g.area.begin_record());
         if let Some(put) = put {
@@ -3883,8 +3888,7 @@ fn shortcut_list(gui: &unleashed_assets::gui::GuiDb, game_dir: Option<&Path>) ->
         }
         None => None,
     };
-    let own = text.is_some();
-    let list = unleashed_assets::shortcuts::arranged(gui.shortcuts.clone(), text.as_deref().unwrap_or(""));
+    let (list, own) = unleashed_assets::shortcuts::arranged(gui.shortcuts.clone(), text.as_deref().unwrap_or(""));
     let order = if own { "in the player's own order" } else { "in the default order" };
     log::info!("shortcut bar: {} buttons, {order}", list.len());
     list
@@ -4183,6 +4187,10 @@ impl App {
                 _ => None,
             };
         }
+        // The shortcut bar stands clear of the windows below, and its buttons work while one is open.
+        if let Some(shortcut_bar::Hit::Button(n)) = self.shortcut_point() {
+            return self.shortcut_target(n, game);
+        }
         // The equipment window stands in for the vehicle's: its pieces have their items' boxes, and nothing else does.
         if let Some(grid) = self.equipment_grid() {
             let geometry = self.equipment_geometry(game, &grid)?;
@@ -4359,9 +4367,6 @@ impl App {
                 anchor: self.queue_layout()?.slot(n),
                 shift: tooltip::SLOT_SHIFT * scale,
             });
-        }
-        if let Some(shortcut_bar::Hit::Button(n)) = self.shortcut_point() {
-            return self.shortcut_target(n, game);
         }
         let quickbar::Hit::Slot { row, col } = self.bar_point()? else { return None };
         let index = quickbar::slot_index(&game.world.quickbar_pages, row, col);
@@ -4957,6 +4962,7 @@ impl App {
             self.blueprint_ask = None;
             self.string_ask = None;
             self.import_ask = None;
+            self.book_new_q = None;
             self.end_string();
             self.end_blueprint();
             self.end_planner();

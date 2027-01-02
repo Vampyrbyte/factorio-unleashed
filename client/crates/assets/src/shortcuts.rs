@@ -109,9 +109,13 @@ fn act_of(dump: &Value, action: &str, proto: &Value) -> (ShortcutAct, Option<Str
     (act, Some(item.to_string()))
 }
 
-/// The prototype type and the prototype of `name` in the dump: the type whose section has it.
-fn item_proto<'a>(dump: &'a Value, name: &str) -> Option<(&'a str, &'a Value)> {
-    dump.as_object()?.iter().find_map(|(kind, protos)| protos.get(name).map(|proto| (kind.as_str(), proto)))
+/// The item types a button's tool is known by.
+const TOOL_TYPES: [&str; 5] = ["copy-paste-tool", "blueprint", "blueprint-book", "deconstruction-item", "upgrade-item"];
+
+/// The type and the prototype of the tool item `name`. Only the item types of [`TOOL_TYPES`] are looked in: a recipe or
+/// a shortcut may have the same name. None for any other item.
+fn item_proto<'a>(dump: &'a Value, name: &str) -> Option<(&'static str, &'a Value)> {
+    TOOL_TYPES.into_iter().find_map(|kind| Some((kind, dump.get(kind)?.get(name)?)))
 }
 
 /// The button style of a shortcut: its `style`'s colour (`blue`, `red`, `green`), else the plain one.
@@ -126,14 +130,14 @@ fn style_of(proto: &Value) -> &'static str {
 
 /// `list` in the player's own order, without the ones the player took off the bar. `player_data` is the text of the
 /// game's `player-data.json`. A shortcut the file doesn't name comes after the named ones, in `list`'s order. Without
-/// a readable `shortcut-bar` list, `list` as it is.
-pub fn arranged(list: Vec<Shortcut>, player_data: &str) -> Vec<Shortcut> {
+/// a readable `shortcut-bar` list, `list` as it is. Also whether the player's order was there.
+pub fn arranged(list: Vec<Shortcut>, player_data: &str) -> (Vec<Shortcut>, bool) {
     let Ok(data) = serde_json::from_str::<Value>(player_data) else {
         log::warn!("shortcut order: player-data.json can't be read, the default order is used");
-        return list;
+        return (list, false);
     };
     let Some(entries) = data.get("shortcut-bar").and_then(Value::as_array) else {
-        return list;
+        return (list, false);
     };
     // Each name counts once, by its first entry. A name that is docked or disabled is named but not on the bar.
     let mut named: HashSet<String> = HashSet::new();
@@ -156,7 +160,7 @@ pub fn arranged(list: Vec<Shortcut>, player_data: &str) -> Vec<Shortcut> {
         }
     }
     out.extend(pool.into_iter().filter(|s| !named.contains(&s.name)));
-    out
+    (out, true)
 }
 
 #[cfg(test)]
@@ -198,6 +202,7 @@ mod tests {
             "blueprint-book": {"made-up-book": {"name": "made-up-book"}},
             "deconstruction-item": {"made-up-deconstruct": {"name": "made-up-deconstruct"}},
             "upgrade-item": {"made-up-upgrade": {"name": "made-up-upgrade"}},
+            "recipe": {"made-up-upgrade": {"name": "made-up-upgrade"}, "made-up-copy": {"name": "made-up-copy"}},
             "selection-tool": {"made-up-selector": {"name": "made-up-selector"}}
         })
     }
@@ -301,24 +306,26 @@ mod tests {
             {"name": "a", "docked": true, "enabled": true},
             {"docked": true}
         ]}"#;
-        assert_eq!(names(&arranged(four(), text)), vec!["c", "d", "b"], "a off, unknown skipped, missing one after");
+        assert_eq!(names(&arranged(four(), text).0), vec!["c", "d", "b"], "a off, unknown skipped, missing one after");
     }
 
     #[test]
     fn a_name_counts_once_and_a_missing_flag_is_on() {
         let text =
             r#"{"shortcut-bar": [{"name": "b"}, {"name": "b", "enabled": false}, {"name": "a", "docked": false}]}"#;
-        assert_eq!(names(&arranged(four(), text)), vec!["b", "c", "d"]);
+        assert_eq!(names(&arranged(four(), text).0), vec!["b", "c", "d"]);
     }
 
     #[test]
     fn without_a_readable_list_the_order_is_kept() {
         let none = "{\"other\": []}";
-        assert_eq!(names(&arranged(four(), none)), vec!["a", "b", "c", "d"], "no list: as it is");
-        assert_eq!(names(&arranged(four(), "not json {")), vec!["a", "b", "c", "d"], "text that isn't JSON");
-        assert_eq!(names(&arranged(four(), "")), vec!["a", "b", "c", "d"], "empty text");
+        assert_eq!(names(&arranged(four(), none).0), vec!["a", "b", "c", "d"], "no list: as it is");
+        assert_eq!(names(&arranged(four(), "not json {").0), vec!["a", "b", "c", "d"], "text that isn't JSON");
+        assert_eq!(names(&arranged(four(), "").0), vec!["a", "b", "c", "d"], "empty text");
+        assert!(!arranged(four(), "").1 && !arranged(four(), "{}").1, "no order of the player's own");
+        assert!(arranged(four(), r#"{"shortcut-bar": []}"#).1);
         assert_eq!(
-            names(&arranged(four(), r#"{"shortcut-bar": 3}"#)),
+            names(&arranged(four(), r#"{"shortcut-bar": 3}"#).0),
             vec!["a", "b", "c", "d"],
             "a list that isn't one"
         );
