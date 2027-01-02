@@ -3,8 +3,8 @@
 //! interface's styles, and is made again only when it has changed. Its picture and dot are quads of the chart pass
 //! (see `map_view`), drawn between the interface's quads.
 
-use unleashed_assets::gui::GuiDb;
-use unleashed_render::{PIXELS_PER_TILE_AT_ZOOM_1, UiQuad};
+use unleashed_assets::gui::{GuiDb, Look};
+use unleashed_render::{PIXELS_PER_TILE_AT_ZOOM_1, UiQuad, UiRegion};
 
 use crate::ui::Ui;
 
@@ -35,6 +35,9 @@ pub fn pixels_per_tile(notch: i32, scale: f64) -> f64 {
     PIXELS_PER_TILE_AT_ZOOM_1 * zoom(notch) * scale
 }
 
+/// The width of the frame's border, which its style draws outside its rectangle.
+const BORDER: f64 = 4.0;
+
 /// Where the minimap's frame and picture are, in window pixels, at one window size and scale.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Layout {
@@ -44,14 +47,15 @@ pub struct Layout {
 }
 
 impl Layout {
-    /// The frame in the top right corner of a window of `window` pixels, at interface scale `scale`, with the picture
-    /// in its middle.
+    /// The frame in the top right corner of a window of `window` pixels, at interface scale `scale`, its border just
+    /// inside the window, with the picture in its middle.
     pub fn new(window: (u32, u32), scale: f64) -> Self {
         let side = FRAME * scale;
-        let x = f64::from(window.0) - side;
+        let border = BORDER * scale;
+        let x = f64::from(window.0) - side - border;
         let inset = (FRAME - PICTURE) / 2.0 * scale;
         let picture = PICTURE * scale;
-        Self { scale, frame: [x, 0.0, side, side], picture: [x + inset, inset, picture, picture] }
+        Self { scale, frame: [x, border, side, side], picture: [x + inset, border + inset, picture, picture] }
     }
 
     /// The frame's rectangle (x, y, width, height).
@@ -79,6 +83,7 @@ struct Key {
     hovered: bool,
     /// The interface's pictures that have arrived (a picture arriving changes the drawing).
     arrivals: u64,
+    white: Option<UiRegion>,
 }
 
 /// The minimap's frame as quads of the interface.
@@ -91,7 +96,14 @@ pub struct Minimap {
 impl Minimap {
     /// Draws the frame for `shown` (its layout, and whether the mouse is on it), or clears it when `shown` is None.
     /// Nothing is drawn without the interface's styles. True when the drawing changed.
-    pub fn update(&mut self, ui: &mut Ui, gui: Option<&GuiDb>, shown: Option<(Layout, bool)>) -> bool {
+    /// `white` is the interface's white pixel (`Ui::white`).
+    pub fn update(
+        &mut self,
+        ui: &mut Ui,
+        gui: Option<&GuiDb>,
+        shown: Option<(Layout, bool)>,
+        white: Option<UiRegion>,
+    ) -> bool {
         let (Some(gui), Some((layout, hovered))) = (gui, shown) else {
             if self.drawn.take().is_none() {
                 return false;
@@ -99,12 +111,12 @@ impl Minimap {
             self.quads.clear();
             return true;
         };
-        let key = Key { layout, hovered, arrivals: ui.arrivals };
+        let key = Key { layout, hovered, arrivals: ui.arrivals, white };
         if self.drawn.as_ref() == Some(&key) {
             return false;
         }
         self.quads.clear();
-        draw(ui, gui, &layout, hovered, &mut self.quads);
+        draw(ui, gui, &layout, hovered, white, &mut self.quads);
         self.drawn = Some(key);
         true
     }
@@ -115,17 +127,20 @@ impl Minimap {
     }
 }
 
-/// The frame's look, then the hovered look of the minimap's slot over it when the mouse is on it. The picture is drawn
-/// over the middle, so the hovered look shows as an edge.
-fn draw(ui: &mut Ui, gui: &GuiDb, layout: &Layout, hovered: bool, out: &mut Vec<UiQuad>) {
+/// The frame's look, black inside it, then the coloured inner shadow of the minimap's hovered slot over the black when
+/// the mouse is on it. The picture is drawn over the middle, so that shows as an edge.
+fn draw(ui: &mut Ui, gui: &GuiDb, layout: &Layout, hovered: bool, white: Option<UiRegion>, out: &mut Vec<UiQuad>) {
     let s = layout.scale;
     if let Some(frame) = gui.frames.get("minimap_frame") {
         ui.look(out, &frame.look, layout.frame(), s);
     }
+    // The picture stands in black, and the hovered slot's shadow lies over the black.
+    if let Some(white) = white {
+        Ui::fill(out, layout.frame(), white, [0.0, 0.0, 0.0, 1.0]);
+    }
     if hovered && let Some(style) = gui.buttons.get("minimap_slot") {
-        ui.prepare(&style.hovered);
-        ui.look(out, &style.hovered, layout.frame(), s);
-        ui.glow(out, &style.hovered, layout.frame(), s);
+        let edge = Look { shadow: style.hovered.shadow.clone(), ..Look::default() };
+        ui.look(out, &edge, layout.frame(), s);
     }
 }
 
@@ -136,20 +151,20 @@ mod tests {
     #[test]
     fn the_frame_is_in_the_top_right_corner_and_the_picture_in_its_middle() {
         let at_one = Layout::new((1856, 1016), 1.0);
-        assert_eq!(at_one.frame(), [1616.0, 0.0, 240.0, 240.0]);
-        assert_eq!(at_one.picture_px(), [1624, 8, 224, 224], "8 pixels in on each side");
+        assert_eq!(at_one.frame(), [1612.0, 4.0, 240.0, 240.0]);
+        assert_eq!(at_one.picture_px(), [1620, 12, 224, 224], "8 pixels in on each side");
         let at_two = Layout::new((1856, 1016), 2.0);
-        assert_eq!(at_two.frame(), [1376.0, 0.0, 480.0, 480.0], "twice the size at scale 2");
-        assert_eq!(at_two.picture_px(), [1392, 16, 448, 448]);
+        assert_eq!(at_two.frame(), [1368.0, 8.0, 480.0, 480.0], "twice the size at scale 2");
+        assert_eq!(at_two.picture_px(), [1384, 24, 448, 448]);
     }
 
     #[test]
     fn the_hit_is_the_whole_frame_and_nothing_beyond() {
         let layout = Layout::new((1856, 1016), 1.0);
-        assert!(layout.hit((1616.0, 0.0)), "the top left corner");
-        assert!(layout.hit((1855.0, 239.0)), "the bottom right pixel");
-        assert!(!layout.hit((1615.0, 10.0)), "just left of it");
-        assert!(!layout.hit((1700.0, 240.0)), "just below it");
+        assert!(layout.hit((1612.0, 4.0)), "the top left corner");
+        assert!(layout.hit((1851.0, 243.0)), "the bottom right pixel");
+        assert!(!layout.hit((1611.0, 10.0)), "just left of it");
+        assert!(!layout.hit((1700.0, 244.0)), "just below it");
         let two = Layout::new((1856, 1016), 2.0);
         assert!(two.hit((1400.0, 400.0)), "the frame at scale 2 is bigger");
         assert!(!two.hit((1400.0, 500.0)));

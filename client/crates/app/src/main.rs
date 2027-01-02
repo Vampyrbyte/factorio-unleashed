@@ -3771,7 +3771,9 @@ impl App {
             };
             if let Some(ui) = self.ui.as_mut() {
                 ui_changed |= self.area_border.update(ui, renderer, border, window.scale_factor());
-                ui_changed |= self.minimap.update(ui, game.gui_db(), minimap.map(|layout| (layout, minimap_hover)));
+                let white = ui.white(renderer);
+                let shown = minimap.map(|layout| (layout, minimap_hover));
+                ui_changed |= self.minimap.update(ui, game.gui_db(), shown, white);
                 // The blueprint window's preview: its panel lies over the quads of the windows under it, so the
                 // picker, tooltip and held item lie over the preview.
                 let under = self.area_border.quads().len()
