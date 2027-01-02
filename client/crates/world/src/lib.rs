@@ -4,13 +4,16 @@
 //! the latest message. No prediction (PLAN.md, "Presentation first").
 
 pub mod motion;
+pub mod screen;
+pub use screen::{Parts, screen_slots};
 pub mod walk;
 
 use std::collections::{HashMap, HashSet};
 
 use unleashed_protocol::{
-    CharInfo, ChunkMsg, DayCycle, Decorative, DecorativesMsg, EntityRecord, EntityRef, EntsMsg, FIXED_ONE, FloorItem,
-    GroundItem, Guns, NamedProtos, PickedUp, ServerMsg, Sky, States,
+    AltItem, AltMachine, AltRow, AltView, CharInfo, ChunkMsg, DayCycle, Decorative, DecorativesMsg, EntityRecord,
+    EntityRef, EntsMsg, FIXED_ONE, FloorItem, Grid, GroundItem, GuiState, Guns, ItemId, NamedProtos, PickedUp,
+    PoleQuality, QualityInfo, QueueEntry, Recipe, ServerMsg, Sky, States, alt_view, is_normal_quality,
 };
 
 pub const CHUNK_SIZE: i32 = 32;
@@ -107,11 +110,72 @@ pub struct Entity {
     /// Marked for deconstruction (`extra.d` is 1): the game draws a red cross on it. A record sent again
     /// without `d` is not marked any more.
     pub marked: bool,
+    /// The entity's or ghost's quality (`extra.q`), None for normal: the game's default, also when the bridge
+    /// sends `normal`.
+    pub quality: Option<String>,
+    /// Marked for upgrade (`extra.up`): the prototype id of the target, and the target's quality when it isn't
+    /// normal (`extra.uq`). None when it isn't marked.
+    pub upgrade: Option<(u32, Option<String>)>,
+    /// What the building or ghost shows as its own icons in Alt mode (`extra.av`, replaced by `avu`). None when it
+    /// shows none.
+    pub view: Option<Box<AltView>>,
+}
+
+/// Alt mode's contents by unit number, from `ac`, `am` and `af`: the chests' items, the machines' slots and the
+/// tanks' fluids. The rows answer one turning on of Alt mode (`g`); the rows of another are dropped.
+#[derive(Debug, Default)]
+pub struct AltContents {
+    /// The count of the turning on Alt mode is on with, None while it is off.
+    pub g: Option<u32>,
+    /// Each chest's items, most first (none for a chest that has none now).
+    pub chests: HashMap<u64, Vec<AltItem>>,
+    /// Each machine's module slots and second list.
+    pub machines: HashMap<u64, AltMachine>,
+    /// Each storage tank's fluid.
+    pub fluids: HashMap<u64, String>,
+}
+
+impl AltContents {
+    /// Alt mode went on with count `g`: rows from now on are for it.
+    pub fn turn_on(&mut self, g: u32) {
+        self.g = Some(g);
+        self.clear_rows();
+    }
+
+    /// Alt mode went off: nothing is kept.
+    pub fn turn_off(&mut self) {
+        self.g = None;
+        self.clear_rows();
+    }
+
+    /// Forgets every row, as a new session or surface does. The count stays: the bridge is told it again.
+    pub fn clear_rows(&mut self) {
+        self.chests.clear();
+        self.machines.clear();
+        self.fluids.clear();
+    }
+
+    /// Forgets what the rows say about `unit`, which has gone.
+    pub fn forget(&mut self, unit: u64) {
+        self.chests.remove(&unit);
+        self.machines.remove(&unit);
+        self.fluids.remove(&unit);
+    }
+
+    /// Whether rows with count `g` are for the turning on Alt mode is on with.
+    pub fn is_current(&self, g: u32) -> bool {
+        self.g == Some(g)
+    }
 }
 
 /// Adds a `iprotos` or `dprotos` message's names to `names`.
 fn insert_names(names: &mut HashMap<u32, String>, p: &NamedProtos) {
     names.extend(p.list.iter().map(|(id, name)| (*id, name.clone())));
+}
+
+/// The reaches of a `pq` message's poles, by prototype id and quality name.
+fn pole_reaches(list: &[PoleQuality]) -> HashMap<(u32, String), PoleReach> {
+    list.iter().map(|p| ((p.proto, p.quality.clone()), PoleReach { wire: p.wire, supply: p.supply })).collect()
 }
 
 /// `0xRRGGBB` to 0-1 RGB.
@@ -163,6 +227,18 @@ impl From<&EntityRecord> for Entity {
             let name = c.replace('-', "_");
             CLIFF_PIECES.iter().copied().find(|p| *p == name.as_str())
         });
+        // A quality name, None for normal (or a missing or empty one).
+        let quality_at = |key: &str| {
+            extra
+                .and_then(|e| e.get(key))
+                .and_then(|q| q.as_str())
+                .filter(|q| !is_normal_quality(q))
+                .map(str::to_string)
+        };
+        let upgrade = extra
+            .and_then(|e| e.get("up"))
+            .and_then(|u| u32::try_from(u.as_u64()?).ok())
+            .map(|target| (target, quality_at("uq")));
         Self {
             unit: r.unit,
             proto: r.proto,
@@ -183,6 +259,9 @@ impl From<&EntityRecord> for Entity {
             heat_joined: extra.and_then(|e| e.get("hc")).and_then(|h| u32::try_from(h.as_u64()?).ok()).unwrap_or(0),
             cliff,
             marked: extra.and_then(|e| e.get("d")).and_then(|d| d.as_u64()) == Some(1),
+            quality: quality_at("q"),
+            upgrade,
+            view: extra.and_then(|e| e.get("av")).and_then(alt_view).map(Box::new),
         }
     }
 }
@@ -234,6 +313,14 @@ pub struct Dead {
 /// The bridge's allowance on the build distance (it measures to the entity's centre).
 pub const REACH_SLACK: f64 = 1.5;
 
+/// An electric pole's reaches in one quality above normal (`pq`), in tiles: how far its copper wires reach and how
+/// far its supply area reaches from its centre.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PoleReach {
+    pub wire: f64,
+    pub supply: f64,
+}
+
 pub struct World {
     pub surface: Option<String>,
     pub entity_protos: HashMap<u32, EntityProto>,
@@ -268,6 +355,14 @@ pub struct World {
     pub sky: Option<Sky>,
     /// The surface's day/night cycle (defaults until a `planet` arrives).
     pub day: DayCycle,
+    /// The game's qualities, lowest level first (`quals`; empty until the bridge sends them).
+    pub qualities: Vec<QualityInfo>,
+    /// The electric poles' reaches in the qualities above normal, by prototype id and quality name (`pq`). Empty
+    /// until the bridge sends them; a pole in normal quality is not in it (its build data's reaches are).
+    pub pole_quality: HashMap<(u32, String), PoleReach>,
+    /// The ids of the poles in `pole_quality`, by prototype name, so a pole's reaches are found without a search of
+    /// `entity_protos`. Made from the prototypes at the `pq` (which comes after them in the handshake).
+    pub pole_ids: HashMap<String, u32>,
     /// Entity states by unit number (`st`: 1 working, 0 not, other values for some types).
     pub states: HashMap<u64, i64>,
     /// Lit lamps showing a colour (0-1 RGB, as sent), by unit number.
@@ -287,6 +382,11 @@ pub struct World {
     pub statuses: HashMap<u64, u8>,
     /// The modules in each machine's slots by unit number (`u.md`: item ids, 0 an empty slot).
     pub modules: HashMap<u64, Vec<u32>>,
+    /// Alt mode's contents by unit number (`ac`, `am`, `af`), see [`AltContents`].
+    pub alt: AltContents,
+    /// The rows of small icons Alt mode draws for each prototype's inventories, by prototype id (`eprops`). Kept
+    /// until a welcome; a later message for the same prototype replaces its rows.
+    pub alt_rows: HashMap<u32, Vec<AltRow>>,
     /// The wind as `(speed in tiles per tick, orientation in turns)` (`u.wd`). Cleared when the
     /// surface changes and on a new session; the bridge sends it again after either.
     pub wind: Option<(f32, f32)>,
@@ -294,6 +394,11 @@ pub struct World {
     pub player_state: PlayerState,
     /// The character tab, once the bridge sent it.
     pub char_info: Option<CharInfo>,
+    /// The grid of the vehicle the character has open or sits in (`eq` with kind "veh"); None without a grid. The
+    /// character's own armour grid is not kept here.
+    pub vehicle_grid: Option<Grid>,
+    /// The character's armour grid (`eq` with kind "char"); None without one. The bar's switches read it.
+    pub character_grid: Option<Grid>,
     /// Ticks between mover updates (`mv`'s `p`), from the latest complete round. 2 until one comes.
     pub mover_period: u32,
     /// The tick of the latest complete `mv` round (the tick its last part was sent at).
@@ -311,14 +416,50 @@ pub struct World {
     pub health: HashMap<u64, f32>,
     /// Entities seen in the `hp` round being collected, across its parts.
     health_round: Vec<(u64, f32)>,
-    /// The quickbar's 100 slots (`qb`), "" for empty; empty until the bridge sends it.
-    pub quickbar: Vec<String>,
-    /// The quickbar's active page, 1-10 (1 until the bridge says).
+    /// The quickbar's 100 slots (`qb`): each item with its quality, None for an empty slot; empty until the bridge sends
+    /// it.
+    pub quickbar: Vec<Option<ItemId>>,
+    /// The quickbar's active page, 1-10 (1 until the bridge says): the top row's.
     pub quickbar_page: u32,
+    /// Each quickbar row's page, the top row first (`[quickbar_page]` until the bridge says more).
+    pub quickbar_pages: Vec<u32>,
     /// The main inventory's slots (`slots`), None for an empty one.
-    pub main_slots: Vec<Option<(String, u32)>>,
+    pub main_slots: Vec<Option<(ItemId, u32)>>,
+    /// The trash slots (`slots`' `trash`), None for an empty one; empty when the character has none.
+    pub trash_slots: Vec<Option<(ItemId, u32)>>,
+    /// The main inventory's slot filters (`slots`' `fl`): (slot 1-based, item and quality).
+    pub main_filters: Vec<(u32, ItemId)>,
+    /// The game's numbers of the main inventory's blueprints, planners and books (`slots`' `num`): (slot 1-based, number).
+    pub main_numbers: Vec<(u32, u64)>,
     /// The character's guns and their ammo (`guns`); None until the bridge sends them, and after a new session.
     pub guns: Option<Guns>,
+    /// The open machine screen (`gui`), the last one the bridge sent; None when none is open. A `closed` for its
+    /// unit clears it, and so does a new session.
+    pub screen: Option<GuiState>,
+    /// The hand-craftable recipes (`rdet`), sorted by group, subgroup and order, then name. Replaced only when a
+    /// whole list has come (see [`World::recipe_part`]).
+    pub recipes: Vec<Recipe>,
+    /// Counts every complete recipe list, and a new session, so that a cache of the recipes knows when to work again.
+    pub recipes_rev: u64,
+    /// The parts of a recipe list still coming (`rdet`), when one has started.
+    recipe_round: Option<RecipeRound>,
+    /// How many of each recipe the character could craft now (`craftable`, non-zero only).
+    pub craftable: HashMap<String, u32>,
+    /// The crafting queue (`cq`), the entry being made first.
+    pub craft_queue: Vec<QueueEntry>,
+    /// The progress of the queue's first entry, in thousandths (`cq`'s `pr`).
+    pub craft_progress: u32,
+    /// The technology being researched and its progress in thousandths (`rs`); None when none is.
+    pub research: Option<(String, u32)>,
+    /// The open screen's joined slot list (see [`screen_slots`]); empty when no screen is open.
+    pub screen_slots: Vec<Option<(ItemId, u32)>>,
+}
+
+/// A recipe list being collected from its parts: how many parts it has, the last part that came, and the recipes so far.
+struct RecipeRound {
+    parts: u32,
+    last: u32,
+    list: Vec<Recipe>,
 }
 
 impl Default for World {
@@ -343,6 +484,9 @@ impl Default for World {
             mv_round: Vec::new(),
             sky: None,
             day: DayCycle::default(),
+            qualities: Vec::new(),
+            pole_quality: HashMap::new(),
+            pole_ids: HashMap::new(),
             states: HashMap::new(),
             lamp_colours: HashMap::new(),
             always_on: HashSet::new(),
@@ -352,9 +496,13 @@ impl Default for World {
             decoratives: HashMap::new(),
             statuses: HashMap::new(),
             modules: HashMap::new(),
+            alt: AltContents::default(),
+            alt_rows: HashMap::new(),
             wind: None,
             player_state: PlayerState::default(),
             char_info: None,
+            vehicle_grid: None,
+            character_grid: None,
             mover_period: 2,
             movers_tick: 0,
             ground_items: Vec::new(),
@@ -364,8 +512,21 @@ impl Default for World {
             health_round: Vec::new(),
             quickbar: Vec::new(),
             quickbar_page: 1,
+            quickbar_pages: vec![1],
             main_slots: Vec::new(),
+            trash_slots: Vec::new(),
+            main_filters: Vec::new(),
+            main_numbers: Vec::new(),
             guns: None,
+            screen: None,
+            recipes: Vec::new(),
+            recipes_rev: 0,
+            recipe_round: None,
+            craftable: HashMap::new(),
+            craft_queue: Vec::new(),
+            craft_progress: 0,
+            research: None,
+            screen_slots: Vec::new(),
         }
     }
 }
@@ -380,6 +541,9 @@ impl World {
                 // A new session: everything about the world comes again.
                 self.surface = Some(w.surface.clone());
                 self.entity_protos.clear();
+                self.pole_quality.clear();
+                self.pole_ids.clear();
+                self.alt_rows.clear();
                 self.tile_protos.clear();
                 self.floor_items.clear();
                 self.repair_tools.clear();
@@ -389,6 +553,15 @@ impl World {
                 self.wind = None;
                 self.char_info = None;
                 self.guns = None;
+                self.screen = None;
+                self.screen_slots.clear();
+                self.recipes.clear();
+                self.recipe_round = None;
+                self.recipes_rev += 1;
+                self.craftable.clear();
+                self.craft_queue.clear();
+                self.craft_progress = 0;
+                self.research = None;
                 self.clear_world();
                 // A welcome with a character brings it back. One without (`u` 0) keeps a `dead` we had, with its tick
                 // reset: a new session's ticks may be lower than the old one's.
@@ -490,6 +663,13 @@ impl World {
                 self.player_state = PlayerState::default();
             }
             ServerMsg::CharInfo(c) => self.char_info = Some(*c),
+            ServerMsg::Equipment(g) => {
+                if g.vehicle {
+                    self.vehicle_grid = (g.w > 0).then(|| g.clone());
+                } else {
+                    self.character_grid = (g.w > 0).then(|| g.clone());
+                }
+            }
             ServerMsg::Movers { part, parts, period, movers } => {
                 if *part == 1 {
                     self.mv_round.clear();
@@ -526,6 +706,47 @@ impl World {
             }
             ServerMsg::Sky(sky) => self.sky = Some(*sky),
             ServerMsg::Planet(day) => self.day = day.clone(),
+            ServerMsg::Qualities(list) => self.qualities = list.clone(),
+            ServerMsg::PoleQualities(list) => {
+                self.pole_quality = pole_reaches(list);
+                self.pole_ids = list
+                    .iter()
+                    .filter_map(|p| Some((self.entity_protos.get(&p.proto)?.name.clone(), p.proto)))
+                    .collect();
+            }
+            ServerMsg::EntityProps(list) => {
+                for (proto, rows) in list {
+                    self.alt_rows.insert(*proto, rows.clone());
+                }
+            }
+            ServerMsg::AltViews(rows) => self.alt_views(rows),
+            ServerMsg::AltChests { g, rows } if self.alt.is_current(*g) => {
+                for (unit, items) in rows {
+                    if items.is_empty() {
+                        self.alt.chests.remove(unit);
+                    } else {
+                        self.alt.chests.insert(*unit, items.clone());
+                    }
+                }
+            }
+            ServerMsg::AltSlots { g, rows } if self.alt.is_current(*g) => {
+                for (unit, machine) in rows {
+                    if machine.is_empty() {
+                        self.alt.machines.remove(unit);
+                    } else {
+                        self.alt.machines.insert(*unit, machine.clone());
+                    }
+                }
+            }
+            ServerMsg::AltFluids { g, rows } if self.alt.is_current(*g) => {
+                for (unit, fluid) in rows {
+                    match fluid {
+                        Some(fluid) => self.alt.fluids.insert(*unit, fluid.clone()),
+                        None => self.alt.fluids.remove(unit),
+                    };
+                }
+            }
+            ServerMsg::AltChests { .. } | ServerMsg::AltSlots { .. } | ServerMsg::AltFluids { .. } => {}
             ServerMsg::States(st) => self.states(st),
             ServerMsg::Speeds(l) => self.speeds.extend(l.iter().copied()),
             ServerMsg::ItemProtos(p) => insert_names(&mut self.item_protos, p),
@@ -534,13 +755,56 @@ impl World {
             ServerMsg::Statuses(l) => self.statuses.extend(l.iter().copied()),
             ServerMsg::Modules(l) => self.modules.extend(l.iter().cloned()),
             ServerMsg::Wind { speed, orientation } => self.wind = Some((*speed, *orientation)),
-            ServerMsg::Quickbar { page, items } => {
+            ServerMsg::Quickbar { page, pages, items } => {
                 self.quickbar = items.clone();
                 self.quickbar_page = *page;
+                self.quickbar_pages = pages.clone();
             }
-            ServerMsg::Slots { main: Some(main) } => self.main_slots = main.clone(),
-            ServerMsg::Slots { main: None } => {}
+            // The filters come with the main inventory, and replace the old ones whenever it is there (none sent: none).
+            ServerMsg::Slots { main, trash, filters, numbers } => {
+                if let Some(main) = main {
+                    self.main_slots = main.clone();
+                    self.main_filters = filters.clone();
+                    self.main_numbers = numbers.clone();
+                }
+                if let Some(trash) = trash {
+                    self.trash_slots = trash.clone();
+                }
+            }
             ServerMsg::Guns(g) => self.guns = Some(g.clone()),
+            // The last screen replaces the one before. Its closing ends the screen only when it is the same unit's.
+            ServerMsg::Gui(gui) if gui.closed => {
+                if self.screen.as_ref().is_some_and(|s| s.unit == gui.unit) {
+                    self.screen = None;
+                    self.screen_slots.clear();
+                }
+            }
+            ServerMsg::Gui(gui) => {
+                let mut next = (**gui).clone();
+                // The recipe list and a lab's packs come only now and then: the same unit's last ones stay until then.
+                if let Some(old) = self.screen.as_ref().filter(|s| s.unit == gui.unit) {
+                    next.recipes = next.recipes.or_else(|| old.recipes.clone());
+                    next.lab = next.lab.or_else(|| old.lab.clone());
+                    // A vehicle's logistic groups come with the lists only, so the same unit's last ones stay.
+                    if let (Some(now), Some(before)) = (next.logistics.as_mut(), old.logistics.as_ref()) {
+                        now.groups = now.groups.clone().or_else(|| before.groups.clone());
+                    }
+                }
+                if let Some(list) = next.recipes.as_mut() {
+                    sort_recipes(list);
+                }
+                self.screen_slots = screen_slots(&next);
+                self.screen = Some(next);
+            }
+            ServerMsg::Research { current, progress } => {
+                self.research = current.as_ref().map(|name| (name.clone(), *progress));
+            }
+            ServerMsg::RecipeDetails { part, parts, recipes } => self.recipe_part(*part, *parts, recipes),
+            ServerMsg::Craftable(list) => self.craftable = list.iter().cloned().collect(),
+            ServerMsg::CraftQueue { progress, entries } => {
+                self.craft_progress = *progress;
+                self.craft_queue = entries.clone();
+            }
             // The client doesn't take these in yet (the app does).
             ServerMsg::HandEvents(_)
             | ServerMsg::BeltSim(_)
@@ -550,6 +814,12 @@ impl World {
             | ServerMsg::History { .. }
             | ServerMsg::Shot(_)
             | ServerMsg::Flying(_)
+            | ServerMsg::Clip(_)
+            | ServerMsg::Book(_)
+            | ServerMsg::BlueprintInfo(_)
+            | ServerMsg::BlueprintOk(_)
+            | ServerMsg::BlueprintString(_)
+            | ServerMsg::PlannerInfo(_)
             | ServerMsg::Other(_) => {}
         }
     }
@@ -599,6 +869,29 @@ impl World {
         }
     }
 
+    /// One part of a recipe list (`rdet`). Part 1 starts a new list; each part must follow the last one of the same
+    /// list, else the unfinished list is dropped. The list replaces `recipes` (sorted) when its last part has come,
+    /// and until then `recipes` stays as it was.
+    fn recipe_part(&mut self, part: u32, parts: u32, recipes: &[Recipe]) {
+        let fits = (1..=parts).contains(&part);
+        let round = match self.recipe_round.take() {
+            _ if !fits => None,
+            _ if part == 1 => Some(RecipeRound { parts, last: 0, list: Vec::new() }),
+            Some(r) if r.parts == parts && part == r.last + 1 => Some(r),
+            _ => None,
+        };
+        let Some(mut round) = round else { return };
+        round.last = part;
+        round.list.extend(recipes.iter().cloned());
+        if part == parts {
+            sort_recipes(&mut round.list);
+            self.recipes = round.list;
+            self.recipes_rev += 1;
+        } else {
+            self.recipe_round = Some(round);
+        }
+    }
+
     fn clear_world(&mut self) {
         self.ground_items.clear();
         self.gi_round = (0, HashMap::new());
@@ -612,6 +905,7 @@ impl World {
         self.decoratives.clear();
         self.statuses.clear();
         self.modules.clear();
+        self.alt.clear_rows();
         self.sky = None;
         self.day = DayCycle::default();
         self.chunks.clear();
@@ -719,6 +1013,7 @@ impl World {
             self.speeds.remove(&r.unit);
             self.statuses.remove(&r.unit);
             self.modules.remove(&r.unit);
+            self.alt.forget(r.unit);
             self.health.remove(&r.unit);
         }
         removed
@@ -746,6 +1041,21 @@ impl World {
                 chunk.entities.retain(|e| !(e.ghost == Some(r.proto) && e.x == r.x && e.y == r.y));
             }
             chunk.entities.push(entity);
+        }
+    }
+
+    /// `avu`: each unit's view replaces the one on its entity. A unit the world doesn't hold is skipped, and so is
+    /// unit 0 (trees and rocks have no views).
+    fn alt_views(&mut self, rows: &[(u64, Option<AltView>)]) {
+        let wanted: HashMap<u64, &Option<AltView>> =
+            rows.iter().filter(|(unit, _)| *unit != 0).map(|(unit, view)| (*unit, view)).collect();
+        if wanted.is_empty() {
+            return;
+        }
+        for entity in self.chunks.values_mut().flat_map(|chunk| chunk.entities.iter_mut()) {
+            if let Some(view) = wanted.get(&entity.unit) {
+                entity.view = (*view).clone().map(Box::new);
+            }
         }
     }
 
@@ -802,11 +1112,37 @@ impl World {
     }
 }
 
+/// The sort key of a recipe: its group's order and name, its subgroup's, then its own order and name.
+fn order_key(r: &Recipe) -> [&str; 6] {
+    [&r.group_order, &r.group, &r.subgroup_order, &r.subgroup, &r.order, &r.name]
+}
+
+/// Sorts recipes by group, subgroup and order, then name (byte order): the order the crafting panel and the
+/// recipe chooser show them in.
+pub fn sort_recipes(list: &mut [Recipe]) {
+    list.sort_by(|a, b| order_key(a).cmp(&order_key(b)));
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
 
     use super::*;
+
+    /// A recipe row as `rdet` sends it, with the group and order given and no parts.
+    fn recipe_line(name: &str, group: &str, group_order: &str, subgroup: &str, order: &str) -> String {
+        format!(r#"["{name}",1,["crafting"],"{group}","{group_order}","{subgroup}","a","{order}",{{}},[]]"#)
+    }
+
+    /// Applies an `rdet` with the given rows as part `part` of `parts`.
+    fn rdet(w: &mut World, part: u32, parts: u32, rows: &[String]) {
+        let line = format!(r#"{{"t":"rdet","part":{part},"parts":{parts},"l":[{}]}}"#, rows.join(","));
+        apply_line(w, &line);
+    }
+
+    fn names(w: &World) -> Vec<&str> {
+        w.recipes.iter().map(|r| r.name.as_str()).collect()
+    }
 
     fn record(extra: Option<serde_json::Value>) -> EntityRecord {
         EntityRecord { unit: 1, proto: 2, x: 0, y: 0, dir: 0, extra }
@@ -1063,6 +1399,27 @@ mod tests {
         assert!(!Entity::from(&record(Some(json!({"d": 0})))).marked);
         assert!(!Entity::from(&record(Some(json!({"tv": 2})))).marked, "a record without d is not marked");
         assert!(!Entity::from(&record(None)).marked);
+    }
+
+    #[test]
+    fn quality_comes_from_extra_q_with_normal_as_none() {
+        let quality = |extra| Entity::from(&record(extra)).quality;
+        assert_eq!(quality(Some(json!({"q": "rare"}))), Some("rare".into()));
+        assert_eq!(quality(Some(json!({"q": "normal"}))), None, "normal is no quality");
+        assert_eq!(quality(Some(json!({"q": ""}))), None, "an empty name is normal too");
+        assert_eq!(quality(Some(json!({"tv": 2}))), None, "a record without q is normal");
+        assert_eq!(quality(None), None);
+    }
+
+    #[test]
+    fn upgrade_comes_from_extra_up_and_its_quality_from_uq() {
+        let upgrade = |extra| Entity::from(&record(extra)).upgrade;
+        assert_eq!(upgrade(Some(json!({"up": 7, "uq": "rare"}))), Some((7, Some("rare".into()))));
+        assert_eq!(upgrade(Some(json!({"up": 7}))), Some((7, None)), "a normal target has no uq");
+        assert_eq!(upgrade(Some(json!({"up": 7, "uq": "normal"}))), Some((7, None)));
+        assert_eq!(upgrade(Some(json!({"uq": "rare"}))), None, "uq alone marks nothing");
+        assert_eq!(upgrade(Some(json!({"up": -1}))), None, "not an id");
+        assert_eq!(upgrade(None), None);
     }
 
     #[test]
@@ -1405,19 +1762,122 @@ mod tests {
     }
 
     #[test]
+    fn quickbar_keeps_each_rows_page_and_the_top_rows_as_the_page() {
+        let mut w = World::default();
+        assert_eq!(w.quickbar_pages, [1]);
+        let qb = unleashed_protocol::parse_line(r#"{"t":"qb","p":3,"pg":[3,1,2,4],"l":[]}"#).unwrap();
+        w.apply(qb.tick, &qb.msg);
+        assert_eq!((w.quickbar_page, w.quickbar_pages.as_slice()), (3, [3, 1, 2, 4].as_slice()));
+    }
+
+    #[test]
     fn quickbar_and_main_inventory_are_kept_and_an_absent_main_keeps_the_old() {
         let mut w = World::default();
         assert_eq!(w.quickbar_page, 1);
         let qb = unleashed_protocol::parse_line(r#"{"t":"qb","p":2,"l":["iron-chest","",""]}"#).unwrap();
         w.apply(qb.tick, &qb.msg);
         assert_eq!((w.quickbar_page, w.quickbar.len()), (2, 3));
-        assert_eq!(w.quickbar[0], "iron-chest");
+        assert_eq!(w.quickbar[0], Some(ItemId::normal("iron-chest")));
         let slots = unleashed_protocol::parse_line(r#"{"t":"slots","l":{"main":[["iron-plate",50],0]}}"#).unwrap();
         w.apply(slots.tick, &slots.msg);
-        assert_eq!(w.main_slots, vec![Some(("iron-plate".to_string(), 50)), None]);
+        assert_eq!(w.main_slots, vec![Some((ItemId::normal("iron-plate"), 50)), None]);
         let none = unleashed_protocol::parse_line(r#"{"t":"slots","l":{}}"#).unwrap();
         w.apply(none.tick, &none.msg);
         assert_eq!(w.main_slots.len(), 2);
+    }
+
+    #[test]
+    fn trash_and_filters_follow_the_slots_message() {
+        let mut w = World::default();
+        let first = unleashed_protocol::parse_line(
+            r#"{"t":"slots","l":{"main":[["iron-plate",50]],"trash":[["stone",3]]},"fl":[[1,"iron-plate"]]}"#,
+        )
+        .unwrap();
+        w.apply(first.tick, &first.msg);
+        assert_eq!(w.trash_slots, vec![Some((ItemId::normal("stone"), 3))]);
+        assert_eq!(w.main_filters, [(1, ItemId::normal("iron-plate"))]);
+        // A message with only the trash keeps the main inventory and its filters.
+        let trash = unleashed_protocol::parse_line(r#"{"t":"slots","l":{"trash":[0]}}"#).unwrap();
+        w.apply(trash.tick, &trash.msg);
+        assert_eq!((w.trash_slots.clone(), w.main_slots.len()), (vec![None], 1));
+        assert_eq!(w.main_filters.len(), 1, "no main, so the filters stay");
+        // A main inventory with no filters clears them, as the bridge sends none when there are none.
+        let cleared = unleashed_protocol::parse_line(r#"{"t":"slots","l":{"main":[0]}}"#).unwrap();
+        w.apply(cleared.tick, &cleared.msg);
+        assert!(w.main_filters.is_empty());
+    }
+
+    #[test]
+    fn the_open_screen_is_the_last_gui_until_its_unit_closes_or_a_new_session() {
+        let mut w = World::default();
+        let open = unleashed_protocol::parse_line(r#"{"t":"gui","u":5,"p":3,"kind":"container","bar":4}"#).unwrap();
+        w.apply(open.tick, &open.msg);
+        assert_eq!(w.screen.as_ref().map(|s| (s.unit, s.bar)), Some((5, Some(4))));
+        let other = unleashed_protocol::parse_line(r#"{"t":"gui","u":9,"closed":true}"#).unwrap();
+        w.apply(other.tick, &other.msg);
+        assert!(w.screen.is_some(), "another unit's closing keeps it");
+        let closed = unleashed_protocol::parse_line(r#"{"t":"gui","u":5,"closed":true}"#).unwrap();
+        w.apply(closed.tick, &closed.msg);
+        assert!(w.screen.is_none(), "the same unit's closing clears it");
+        w.apply(open.tick, &open.msg);
+        w.apply(None, &welcome_message());
+        assert!(w.screen.is_none(), "a new session clears it");
+    }
+
+    #[test]
+    fn a_screen_keeps_the_last_recipes_and_packs_of_its_unit_until_new_ones_come() {
+        let mut w = World::default();
+        let list = unleashed_protocol::parse_line(
+            r#"{"t":"gui","u":5,"kind":"crafter","rl":["b","a"],"rg":[["g","1","s","1"],["g","1","s","1"]]}"#,
+        )
+        .unwrap();
+        w.apply(list.tick, &list.msg);
+        let sorted: Vec<&str> =
+            w.screen.as_ref().unwrap().recipes.as_ref().unwrap().iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(sorted, ["a", "b"], "the list is sorted as rdet's is");
+        let plain = unleashed_protocol::parse_line(r#"{"t":"gui","u":5,"kind":"crafter","pr":10}"#).unwrap();
+        w.apply(plain.tick, &plain.msg);
+        assert_eq!(w.screen.as_ref().unwrap().recipes.as_ref().map(Vec::len), Some(2), "kept without rl");
+        let other = unleashed_protocol::parse_line(r#"{"t":"gui","u":6,"kind":"lab","li":["x"]}"#).unwrap();
+        w.apply(other.tick, &other.msg);
+        assert_eq!(w.screen.as_ref().unwrap().recipes, None, "another unit's list is not kept");
+        let lab = unleashed_protocol::parse_line(r#"{"t":"gui","u":6,"kind":"lab"}"#).unwrap();
+        w.apply(lab.tick, &lab.msg);
+        assert_eq!(w.screen.as_ref().unwrap().lab, Some(vec!["x".to_string()]), "kept without li");
+    }
+
+    #[test]
+    fn a_vehicle_s_logistic_groups_are_kept_for_its_unit_until_new_ones_come() {
+        let mut w = World::default();
+        let first = unleashed_protocol::parse_line(
+            r#"{"t":"gui","u":5,"kind":"car","lc":{"tu":0,"on":1,"sec":{},"gr":[["Ammo",2]]}}"#,
+        )
+        .unwrap();
+        w.apply(first.tick, &first.msg);
+        let plain =
+            unleashed_protocol::parse_line(r#"{"t":"gui","u":5,"kind":"car","lc":{"tu":1,"on":0,"sec":{}}}"#).unwrap();
+        w.apply(plain.tick, &plain.msg);
+        let logistics = w.screen.as_ref().unwrap().logistics.clone().unwrap();
+        assert_eq!((logistics.trash_unrequested, logistics.on), (true, false), "the new state");
+        assert_eq!(logistics.groups, Some(vec![("Ammo".to_string(), 2)]), "kept without gr");
+        let other =
+            unleashed_protocol::parse_line(r#"{"t":"gui","u":6,"kind":"car","lc":{"tu":0,"on":1,"sec":{}}}"#).unwrap();
+        w.apply(other.tick, &other.msg);
+        assert_eq!(w.screen.as_ref().unwrap().logistics.as_ref().unwrap().groups, None, "another unit's are not kept");
+    }
+
+    #[test]
+    fn research_is_the_current_technology_and_its_progress_until_a_new_session() {
+        let mut w = World::default();
+        let rs = unleashed_protocol::parse_line(r#"{"t":"rs","cur":"automation-2","pr":420}"#).unwrap();
+        w.apply(rs.tick, &rs.msg);
+        assert_eq!(w.research, Some(("automation-2".to_string(), 420)));
+        let none = unleashed_protocol::parse_line(r#"{"t":"rs","cur":"","pr":0}"#).unwrap();
+        w.apply(none.tick, &none.msg);
+        assert_eq!(w.research, None);
+        w.apply(rs.tick, &rs.msg);
+        w.apply(None, &welcome_message());
+        assert_eq!(w.research, None, "a new session clears it");
     }
 
     #[test]
@@ -1592,6 +2052,21 @@ mod tests {
     }
 
     #[test]
+    fn the_vehicle_grid_is_kept_and_the_characters_is_not() {
+        let mut w = World::default();
+        apply_line(&mut w, r#"{"t":"eq","kind":"char","u":3,"w":10,"h":10,"l":{}}"#);
+        assert_eq!(w.vehicle_grid, None, "the character's armour grid is not the vehicle's");
+        apply_line(&mut w, r#"{"t":"eq","kind":"veh","u":7,"w":6,"h":8,"l":{}}"#);
+        assert_eq!(w.vehicle_grid.as_ref().map(|g| (g.unit, g.w, g.h)), Some((7, 6, 8)));
+        apply_line(&mut w, r#"{"t":"eq","kind":"veh","u":0,"w":0,"h":0,"l":{}}"#);
+        assert_eq!(w.vehicle_grid, None, "a vehicle with no grid, or none open, has none");
+        apply_line(&mut w, r#"{"t":"eq","kind":"char","u":3,"w":10,"h":10,"l":{}}"#);
+        assert_eq!(w.character_grid.as_ref().map(|g| (g.unit, g.w, g.h)), Some((3, 10, 10)));
+        apply_line(&mut w, r#"{"t":"eq","kind":"char","u":3,"w":0,"h":0,"l":{}}"#);
+        assert_eq!(w.character_grid, None, "a character with no armour grid has none");
+    }
+
+    #[test]
     fn a_dead_older_than_the_last_sign_of_life_is_ignored() {
         let mut w = World::default();
         apply_line(&mut w, r#"{"t":"me","k":50,"u":5,"x":0,"y":0}"#);
@@ -1630,5 +2105,247 @@ mod tests {
         assert_eq!(w.player_state.health, None, "an unknown maximum is no bar");
         apply_line(&mut w, r#"{"t":"me","u":5,"x":0,"y":0}"#);
         assert_eq!(w.player_state.health, None);
+    }
+
+    #[test]
+    fn a_recipe_list_comes_in_parts_and_is_sorted_when_it_is_whole() {
+        let mut w = World::default();
+        let rows = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        rdet(&mut w, 1, 2, &rows(&[&recipe_line("gear", "intermediate", "b", "x", "b")]));
+        assert!(w.recipes.is_empty(), "not whole yet");
+        assert_eq!(w.recipes_rev, 0);
+        rdet(&mut w, 2, 2, &rows(&[&recipe_line("chest", "logistics", "a", "s", "a")]));
+        assert_eq!(names(&w), ["chest", "gear"], "by group order, then subgroup, then order");
+        assert_eq!(w.recipes_rev, 1);
+    }
+
+    #[test]
+    fn recipes_order_by_group_then_subgroup_then_order_then_name() {
+        let mut w = World::default();
+        let rows = [
+            recipe_line("c", "g2", "b", "s", "a"),
+            recipe_line("b", "g1", "a", "s2", "a"),
+            recipe_line("a2", "g1", "a", "s1", "b"),
+            recipe_line("a1", "g1", "a", "s1", "b"),
+            recipe_line("z", "g1", "a", "s1", "a"),
+        ];
+        rdet(&mut w, 1, 1, &rows);
+        assert_eq!(names(&w), ["z", "a1", "a2", "b", "c"]);
+    }
+
+    #[test]
+    fn a_part_that_does_not_follow_drops_the_unfinished_list() {
+        let mut w = World::default();
+        let one = [recipe_line("first", "g", "a", "s", "a")];
+        rdet(&mut w, 1, 3, &one);
+        rdet(&mut w, 3, 3, &one);
+        rdet(&mut w, 2, 3, &one);
+        assert!(w.recipes.is_empty(), "the list was dropped at part 3, so part 2 starts nothing");
+        assert_eq!(w.recipes_rev, 0);
+        rdet(&mut w, 1, 1, &[recipe_line("only", "g", "a", "s", "a")]);
+        assert_eq!(names(&w), ["only"]);
+    }
+
+    #[test]
+    fn a_part_of_another_list_size_or_out_of_range_is_dropped() {
+        let mut w = World::default();
+        rdet(&mut w, 1, 2, &[recipe_line("a", "g", "a", "s", "a")]);
+        rdet(&mut w, 2, 3, &[recipe_line("b", "g", "a", "s", "a")]);
+        rdet(&mut w, 5, 2, &[recipe_line("c", "g", "a", "s", "a")]);
+        assert!(w.recipes.is_empty());
+        rdet(&mut w, 1, 1, &[recipe_line("d", "g", "a", "s", "a")]);
+        assert_eq!(names(&w), ["d"]);
+    }
+
+    #[test]
+    fn a_new_list_keeps_the_old_one_until_it_is_whole() {
+        let mut w = World::default();
+        rdet(&mut w, 1, 1, &[recipe_line("old", "g", "a", "s", "a")]);
+        rdet(&mut w, 1, 2, &[recipe_line("new", "g", "a", "s", "a")]);
+        assert_eq!(names(&w), ["old"], "the old list stays while the new one comes");
+        assert_eq!(w.recipes_rev, 1);
+        rdet(&mut w, 2, 2, &[]);
+        assert_eq!(names(&w), ["new"]);
+        assert_eq!(w.recipes_rev, 2);
+    }
+
+    #[test]
+    fn a_new_session_empties_the_recipes_and_the_queue_but_a_surface_change_keeps_them() {
+        let mut w = World::default();
+        rdet(&mut w, 1, 1, &[recipe_line("a", "g", "a", "s", "a")]);
+        apply_line(&mut w, r#"{"t":"craftable","l":[["a",3]]}"#);
+        apply_line(&mut w, r#"{"t":"cq","pr":500,"l":[[1,"a",2,0]]}"#);
+        w.clear_world();
+        assert_eq!((names(&w), w.craftable.len(), w.craft_queue.len()), (vec!["a"], 1, 1));
+        let rev = w.recipes_rev;
+        w.apply(None, &welcome_message());
+        assert!(w.recipes.is_empty());
+        assert!(w.craftable.is_empty() && w.craft_queue.is_empty());
+        assert_eq!(w.craft_progress, 0);
+        assert_eq!(w.recipes_rev, rev + 1);
+    }
+
+    #[test]
+    fn a_new_session_drops_an_unfinished_list() {
+        let mut w = World::default();
+        rdet(&mut w, 1, 2, &[recipe_line("a", "g", "a", "s", "a")]);
+        w.apply(None, &welcome_message());
+        rdet(&mut w, 2, 2, &[]);
+        assert!(w.recipes.is_empty());
+    }
+
+    #[test]
+    fn craftable_and_the_queue_are_replaced_each_time() {
+        let mut w = World::default();
+        apply_line(&mut w, r#"{"t":"craftable","l":[["a",3],["b",1]]}"#);
+        apply_line(&mut w, r#"{"t":"craftable","l":[["b",2]]}"#);
+        assert_eq!(w.craftable.len(), 1);
+        assert_eq!(w.craftable.get("b"), Some(&2));
+        apply_line(&mut w, r#"{"t":"cq","pr":250,"l":[[3,"a",6,0],[4,"g",2,1]]}"#);
+        assert_eq!((w.craft_progress, w.craft_queue.len()), (250, 2));
+        assert_eq!((w.craft_queue[1].index, w.craft_queue[1].prerequisite), (4, true));
+        apply_line(&mut w, r#"{"t":"cq","l":{}}"#);
+        assert_eq!((w.craft_progress, w.craft_queue.is_empty()), (0, true));
+    }
+
+    #[test]
+    fn pq_gives_each_pole_quality_its_reaches_and_a_later_list_replaces_them() {
+        let mut w = World::default();
+        assert!(w.pole_quality.is_empty(), "none until the bridge sends them");
+        apply_line(&mut w, r#"{"t":"pq","l":[[12,"rare",13,5.5],[12,"uncommon",11,4.5]]}"#);
+        assert_eq!(w.pole_quality.len(), 2);
+        assert_eq!(w.pole_quality[&(12, "rare".to_string())], PoleReach { wire: 13.0, supply: 5.5 });
+        apply_line(&mut w, r#"{"t":"pq","l":[[12,"rare",13,5.5]]}"#);
+        assert_eq!(w.pole_quality.len(), 1, "a later list replaces the earlier one");
+        apply_line(&mut w, r#"{"t":"pq","l":[]}"#);
+        assert!(w.pole_quality.is_empty(), "an empty list says there are none");
+    }
+
+    #[test]
+    fn pq_names_its_poles_by_their_prototypes_and_welcome_clears_them() {
+        let mut w = World::default();
+        let medium = EntityProto {
+            name: "medium-electric-pole".into(),
+            kind: "electric-pole".into(),
+            selection: [-0.5, -0.5, 0.5, 0.5],
+            map_colour: [0, 0, 0],
+        };
+        w.entity_protos.insert(12, medium);
+        apply_line(&mut w, r#"{"t":"pq","l":[[12,"rare",13,5.5],[99,"rare",11,4.5]]}"#);
+        assert_eq!(w.pole_ids.get("medium-electric-pole"), Some(&12), "the id by the name");
+        assert_eq!(w.pole_ids.len(), 1, "an id without a prototype has no name");
+        w.apply(None, &welcome_message());
+        assert!(w.pole_quality.is_empty() && w.pole_ids.is_empty(), "a welcome clears the pole reaches");
+    }
+
+    #[test]
+    fn quals_are_kept_in_the_bridge_s_order_and_replaced_when_sent_again() {
+        let mut w = World::default();
+        assert!(w.qualities.is_empty(), "none until the bridge sends them");
+        apply_line(&mut w, r#"{"t":"quals","l":[["normal",0,1,"ffffff"],["rare",3,0,"ff8000"]]}"#);
+        let names: Vec<(&str, u32, bool)> =
+            w.qualities.iter().map(|q| (q.name.as_str(), q.level, q.unlocked)).collect();
+        assert_eq!(names, [("normal", 0, true), ("rare", 3, false)]);
+        apply_line(&mut w, r#"{"t":"quals","l":[["normal",0,1,"ffffff"]]}"#);
+        assert_eq!(w.qualities.len(), 1, "a later list replaces the earlier one");
+    }
+
+    /// A chunk with a machine (unit 9) whose `av` is a recipe, and a chest (unit 11) with none.
+    fn world_with_alt_entities() -> World {
+        let machine = EntityRecord {
+            unit: 9,
+            proto: 3,
+            x: 256,
+            y: 256,
+            dir: 0,
+            extra: Some(json!({"av": ["r", "iron-gear-wheel"]})),
+        };
+        let chest = EntityRecord { unit: 11, proto: 5, x: 512, y: 512, dir: 0, extra: None };
+        let mut w = World::default();
+        w.apply(None, &ServerMsg::Ents(EntsMsg { cx: 0, cy: 0, part: 1, parts: 1, entities: vec![machine, chest] }));
+        w
+    }
+
+    fn view_of(w: &World, unit: u64) -> Option<AltView> {
+        let entity = w.chunks[&(0, 0)].entities.iter().find(|e| e.unit == unit)?;
+        entity.view.as_deref().cloned()
+    }
+
+    #[test]
+    fn an_entity_reads_its_view_from_extra_av_and_none_without_one() {
+        let w = world_with_alt_entities();
+        assert_eq!(view_of(&w, 9), Some(AltView::Recipe { recipe: "iron-gear-wheel".into(), quality: None }));
+        assert_eq!(view_of(&w, 11), None);
+    }
+
+    #[test]
+    fn avu_replaces_a_view_skips_units_the_world_lacks_and_zero_clears_one() {
+        let mut w = world_with_alt_entities();
+        apply_line(&mut w, r#"{"t":"avu","l":[[9,["f",["iron-plate"],1]],[77,["p","water"]],[11,["p","water"]]]}"#);
+        assert_eq!(view_of(&w, 9), Some(AltView::Filters { filters: vec![filter("iron-plate")], blacklist: true }));
+        assert_eq!(view_of(&w, 11), Some(AltView::Pump { fluid: "water".into() }));
+        apply_line(&mut w, r#"{"t":"avu","l":[[11,0]]}"#);
+        assert_eq!(view_of(&w, 11), None, "0 says it shows none now");
+        assert_eq!(w.chunks[&(0, 0)].entities.len(), 2, "a unit the world lacks adds no entity");
+    }
+
+    fn filter(name: &str) -> unleashed_protocol::AltFilter {
+        unleashed_protocol::AltFilter { name: name.into(), quality: None, comparator: "=".into() }
+    }
+
+    #[test]
+    fn eprops_rows_are_kept_by_prototype_and_a_welcome_clears_them() {
+        let mut w = World::default();
+        apply_line(&mut w, r#"{"t":"eprops","l":[[12,0,0,0,{"isq":[["m",0,0.7,0.5,4,1,1.1,-0.1]]}]]}"#);
+        apply_line(&mut w, r#"{"t":"eprops","l":[[13,0,0,0,{"isq":[["l",0,0.5,0.5,6,2,1,0]]}]]}"#);
+        assert_eq!(w.alt_rows.len(), 2, "a later message adds to the earlier ones");
+        assert_eq!(w.alt_rows[&12][0].per_row, 4);
+        apply_line(&mut w, r#"{"t":"eprops","l":[[12,0,0,0,{"isq":[["a",0,0,1,2,1,1,0]]}]]}"#);
+        assert_eq!(w.alt_rows[&12][0].kind, 'a', "the same prototype's rows are replaced");
+        w.apply(None, &welcome_message());
+        assert!(w.alt_rows.is_empty());
+    }
+
+    #[test]
+    fn alt_contents_are_kept_only_for_the_turning_they_answer() {
+        let mut w = world_with_alt_entities();
+        apply_line(&mut w, r#"{"t":"ac","g":1,"l":[[11,"iron-plate"]]}"#);
+        assert!(w.alt.chests.is_empty(), "no turning on: nothing is kept");
+        w.alt.turn_on(2);
+        apply_line(&mut w, r#"{"t":"ac","g":1,"l":[[11,"iron-plate"]]}"#);
+        assert!(w.alt.chests.is_empty(), "an answer to another turning is dropped");
+        apply_line(&mut w, r#"{"t":"ac","g":2,"l":[[11,"iron-plate",["copper-plate",["iron-plate","rare"]]]]}"#);
+        assert_eq!(w.alt.chests[&11].len(), 3, "the kinds, with their qualities");
+        apply_line(&mut w, r#"{"t":"ac","g":2,"l":[[11]]}"#);
+        assert!(!w.alt.chests.contains_key(&11), "[unit] says it has none now");
+        w.alt.turn_off();
+        apply_line(&mut w, r#"{"t":"ac","g":2,"l":[[11,"iron-plate"]]}"#);
+        assert!(w.alt.chests.is_empty(), "off keeps nothing");
+    }
+
+    #[test]
+    fn machine_and_tank_rows_go_with_their_unit_and_a_removed_unit_forgets_them() {
+        let mut w = world_with_alt_entities();
+        w.alt.turn_on(3);
+        apply_line(&mut w, r#"{"t":"am","g":3,"l":[[9,["speed-module",0]]]}"#);
+        apply_line(&mut w, r#"{"t":"af","g":3,"l":[[11,"water"]]}"#);
+        assert_eq!(w.alt.machines[&9].modules.len(), 2);
+        assert_eq!(w.alt.fluids[&11], "water");
+        apply_line(&mut w, r#"{"t":"af","g":3,"l":[[11]]}"#);
+        assert!(w.alt.fluids.is_empty(), "[unit] says the tank is empty now");
+        apply_line(&mut w, r#"{"t":"af","g":3,"l":[[11,"water"]]}"#);
+        w.apply(None, &ServerMsg::Removed(EntityRef { unit: 11, proto: 5, x: 512, y: 512 }));
+        assert!(w.alt.fluids.is_empty(), "a tank that went takes its row");
+        assert!(w.alt.machines.contains_key(&9));
+    }
+
+    #[test]
+    fn a_welcome_clears_the_contents_but_keeps_the_turning() {
+        let mut w = world_with_alt_entities();
+        w.alt.turn_on(4);
+        apply_line(&mut w, r#"{"t":"af","g":4,"l":[[11,"water"]]}"#);
+        w.apply(None, &welcome_message());
+        assert!(w.alt.fluids.is_empty());
+        assert_eq!(w.alt.g, Some(4), "the bridge is told the count again after a welcome");
     }
 }
