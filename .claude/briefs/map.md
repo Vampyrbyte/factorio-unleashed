@@ -55,7 +55,7 @@ we keep our own world limit (0.25), and ask for the charts again on a timer.
 
 ## MB0: the bridge sends the game's own chart (`Unleashed-Bridge-rs`, branch `auto/map`)
 
-Files: `mod/scripts/map.lua`, `docs/PROTOCOL.md`, `tools/protocol.py` (only if it lists message fields), `tests/fake_factorio.lua`,
+Files: `mod/scripts/map.lua`, `docs/PROTOCOL.md`, `tools/protocol.py`, `tests/fake_factorio.lua`,
 the test file that tests `map` today.
 
 `map` with `res` 1 is answered per chunk, nearest the centre first as now:
@@ -68,22 +68,30 @@ the test file that tests `map` today.
 
 Steps:
 1. Add 1 to `RESOLUTIONS`. Check every use of it and of `RES_INDEX`, so that `res` 1 never reaches the old path.
-2. At the top of `chart_step`, `if m.res == 1 then` send as above, `m.job = nil`, return. Its price in `job_price` is 4 for `res` 1.
+2. At the top of `chart_step`, `if m.res == 1 then` send as above, `m.job = nil`, return. The first line of `job_price` is
+   `if res == 1 then return 4 end` (the job has only its step -1).
 3. `st` and `v` come from the game's state only (every peer computes the same). `transport.send_now`, as the other charts.
 4. The fake: `LuaForce.get_chunk_chart(surface, chunk)` (2048 bytes from a table the test can set, nil when not charted),
-   `LuaForce.is_chunk_visible(surface, chunk)`, and `helpers.encode_string` if it has none (any reversible text encoding will do).
-5. PROTOCOL.md: the `map` and `chart` rows, and a paragraph in "Map".
+   which is `F.chunk_charts[cx .. "," .. cy]`; its `is_chunk_visible`, which always says false today, becomes
+   `F.visible[cx .. "," .. cy] == true`; and `helpers.encode_string` (it has none; any reversible text encoding will do).
+5. `tools/protocol.py`, the `chart` branch: a picture with `z` has `n` 32, `z` a string, `v` 0 or 1 and `st`, and no `pal` or `px`; `same` may
+   carry `v`. Other charts are checked as now.
+6. PROTOCOL.md: the `map` and `chart` rows, and a paragraph in "Map".
 
-Tests: a charted chunk gives `z`, `v` and `st`; the same stamp in `h` gives `same` and no `z`; a changed chart with the old stamp gives a new `z`;
+Tests: a charted chunk gives `z`, `v` 0 and `st`, a visible one `v` 1; the same stamp in `h` gives `same` and no `z`; a changed chart with the old stamp gives a new `z`;
 an uncharted one gives `n` 0; `res` 2 still gives `pal` and `px`.
 
-## MC1: the map view (client, branch `auto/map`)
+## MC1a: what is known of the map (client, branch `auto/map`)
 
-### Protocol (`client/crates/protocol`)
+Files: `protocol/src/lib.rs`, `protocol/src/messages.rs`, `world/src/lib.rs`, `app/src/chart.rs` (new), `app/src/main.rs` (only `mod chart;`),
+`app/Cargo.toml`, `client/Cargo.toml`.
+
+### Protocol
 
 - `Command::Map { cx1: i32, cy1: i32, cx2: i32, cy2: i32, have: Vec<(i32, i32, u64)> }` is
   `{"t": "map", "cx1", "cy1", "cx2", "cy2", "res": 1, "h": [[cx, cy, stamp], ...]}`; `h` is left out when empty.
-- `ServerMessage`'s new variant `Chart(Chart)`, `pub struct Chart { pub cx: i32, pub cy: i32, pub surface: u32, pub part: ChartPart }`,
+- `ServerMsg`'s new variant `Chart(Chart)`, with its arm in `parse_value` (`si` is `surface`) and in `world/src/lib.rs`'s match, among the messages
+  the app takes: `pub struct Chart { pub cx: i32, pub cy: i32, pub surface: u32, pub part: ChartPart }`,
   `pub enum ChartPart { Uncharted, Same { stamp: u64, visible: bool }, Picture { stamp: u64, visible: bool, packed: String } }`.
   Follow how the neighbouring messages are parsed. A `chart` with `pal` isn't ours: an error, as for other malformed messages.
 
@@ -102,7 +110,7 @@ impl Charts {
     /// Forgets everything (a new session, or another surface).
     pub fn clear(&mut self);
     pub fn get(&self, cx: i32, cy: i32) -> Option<&Entry>;
-    /// The request for the chunks `x1..=x2`, `y1..=y2`: cut to the 32 x 32 chunks nearest the middle, with the stamps held there.
+    /// The request for the chunks `x1..=x2`, `y1..=y2`: cut as the bridge cuts it (below), with the stamps held there, by (cy, cx).
     pub fn request(&self, x1: i32, y1: i32, x2: i32, y2: i32) -> Command;
 }
 /// `packed` (base64 of a zlib stream of 2048 bytes, RGB565, low byte first) as pixels. None when it is anything else.
@@ -116,7 +124,37 @@ pub fn unpack(packed: &str) -> Option<Pixels>;
   chunk distance, ties by lower `(cx, cy)`) from the chunk just received, which is forgotten.
 - `take` of another surface than the one held clears first. `Same` changes `visible` only, and only when the stamps match. `Uncharted`
   forgets the chunk.
-- Chunks beyond the 32 x 32 in one request: the map view asks in tiles of 32 x 32 chunks, see below.
+- The bridge's cut: `mx = (x1 + x2) / 2` as a float, `x1 = max(x1, floor(mx) - 15)`, `x2 = min(x2, floor(mx) + 16)`; y the same.
+
+### When to ask (also in `chart.rs`)
+
+```rust
+/// Chunks x1, y1, x2, y2, both ends in.
+pub type Area = [i32; 4];
+#[derive(Default)]
+pub struct Asker { /* when each tile was last asked for, the request in flight */ }
+impl Asker {
+    /// The next area to ask for at `now` (seconds), of what `view` shows, or None. What it gives counts as asked.
+    pub fn next(&mut self, view: Area, now: f64) -> Option<Area>;
+    /// An answer for a chunk came.
+    pub fn answered(&mut self, cx: i32, cy: i32);
+    pub fn clear(&mut self);
+}
+```
+
+- `view` is cut into tiles: tile (tx, ty) holds the chunks whose `div_euclid(32)` is (tx, ty). Only the 4 tiles nearest the view's middle count (their centre's
+  squared distance to the view's, ties by lower (ty, tx)): together they are as many chunks as there are slots.
+- The area asked for is the tile cut to `view`. A tile is due when it was never asked for, when the area is not within the one asked for last, or 4 seconds
+  after it was last asked for. Never-asked and grown ones go first, then the one asked for longest ago; ties by nearness.
+- A request is in flight until each chunk of its area has been answered, or 1 second has passed (a full one takes the bridge about
+  0.4 s). The next is given only then, and at least 0.2 s after the last.
+
+Tests: `unpack` of a hand-made picture, of rubbish, of a stream of 2047 and of 2049 bytes; slots reused when full; `take` in each of its cases; the
+request's cut, order and stamps; `Asker`: the order, a view that grows, the 4 seconds, in flight until answered, the 1 second.
+
+## MC1b: the pass that draws it (after MC1a, same branch)
+
+Files: `render/src/chart_pass.rs` (new), `render/src/chart.wgsl` (new), `render/src/lib.rs`.
 
 ### `render/src/chart_pass.rs` and `chart.wgsl` (new)
 
@@ -131,7 +169,7 @@ pub struct ChartPanel { pub rect: [u32; 4], pub quads: Vec<ChartQuad>, pub dots:
 pub struct ChartDot { pub at: [f32; 2], pub radius: f32, pub colour: [f32; 4] }
 ```
 
-`Renderer::upload_chart(&mut self, slot: u32, pixels: &[u8; 4096])`, `Renderer::set_charts(&mut self, view: Option<ChartPanel>, mini: Option<ChartPanel>)`.
+`Renderer::upload_chart(&mut self, slot: u32, pixels: &[u8; 4096])`, `Renderer::set_charts(&mut self, view: Option<ChartPanel>, mini: Option<(usize, ChartPanel)>)`.
 
 - One 2048 x 2048 `Rgba8Unorm` texture, slot `i` at `(i % 64, i / 64) * 32`. The pass draws through the frame's non-sRGB view, as `ui_pass`.
 - The fragment shader reads with `textureLoad`, so chunks can't bleed into each other: the texel is `floor(uv * 32)`, clamped to 0..31, from the slot's
@@ -139,52 +177,68 @@ pub struct ChartDot { pub at: [f32; 2], pub radius: f32, pub colour: [f32; 4] }
   The colour is the texel's times `bright`, alpha 1.
 - Dots are quads with the distance from the centre in the fragment shader, with an edge one pixel soft.
 - `rect` is the scissor rectangle, cut to the target; an empty one draws nothing.
-- `view` is drawn after the lit scene and before the interface's quads. `mini` is drawn after the quads of `set_ui` that come before its place in the list:
-  for MC1 pass None; MC2 gives it its place.
+- `view` is drawn after the lit scene and before the interface's quads. `mini`'s number is how many of `set_ui`'s quads are drawn before it, as `Panel.after`.
+  Where the interface is drawn: the quads `0..mini`, the minimap, `mini..panel.after`, the blueprint panel, the rest. The minimap's number is never
+  past the panel's (cut it if it is).
 - The window's frame, `shot` steps and offscreen captures all draw it, in the same order.
+
+Test: a GPU test like `ui_pass`'s (ignored as those are): a slot's pixels come out, cut to `rect`, a dot over them, and an interface quad over a minimap.
+
+## MC1c: the map view (after MC1b, same branch)
+
+Files: `app/src/camera.rs`, `app/src/map_view.rs` (new: the panel's quads), `app/src/game.rs`, `app/src/main.rs`, and where the dump's utility constants are
+read, for the dot.
 
 ### Camera (`camera.rs`)
 
 - `pub fn set_map(&mut self, on: bool)`. On: the present zoom target is kept aside, the zoom is 0.25 at once, and the limits become 1/256 to `MAX_ZOOM`.
   Off: the kept zoom comes back at once. Calling it twice with the same value does nothing.
 - The step is 2^(1/3) on the map and 2^(1/7) in the world, in place of `ZOOM_STEP` 1.1 (the game's measured steps). Counting notches from `zoom_base` stays: 0.25
-  after three notches down and three up is 0.25 exactly.
+  after three notches down and three up is 0.25 exactly. The limits are right to 1e-9. The present tests that use `ZOOM_STEP` take the world's step.
 - `pub const MAP_ZOOM: f64 = MIN_ZOOM;` and `pub fn shows_chart(&self) -> bool`: the map is on and `zoom() <= MAP_ZOOM * 1.0001`.
 - The keys' pan speed is 2750 pixels a second with the map on, 1600 otherwise.
 - Zooming on the map keeps the point under the mouse in place, as `free_camera` does now.
 
 ### The app (`main.rs`)
 
-- Everywhere `controls.map` changes (the key at ToggleMap, death, a new session, and any other place: find them all), call `camera.set_map`. Opening
-  puts the camera on the character.
-- Escape closes the map when no window of the interface is open; its place is after every other use of Escape.
+- `controls.map` changes in two places, the press of ToggleMap and the character's death: both call `camera.set_map`. Put opening and closing in one
+  function. Opening puts the camera on the character (`camera.jump_to` with `game.world.player`). A new session closes the map.
+- Escape: in `App::input`, after `area_press`, a pressed Escape with `controls.map` closes the map as the key does, and returns.
+- `Game` owns `charts: Charts` and `asker: Asker`. `Game::update` calls `take`, `answered` and `renderer.upload_chart`, and clears both in the
+  `Welcome | Surface` arm.
 - While `shows_chart()`: the chart panel covers the whole window, one quad for each held chunk in view (edges rounded to whole pixels, so neighbours share an edge),
-  `bright` 1 when visible, else 0.6; the character's dot has a radius of `3 * pixels_per_tile`. The scene and the focus use the character's
-  position, and `viewport * 0.5 / (32 * MIN_ZOOM)` as the half extent, in place of the camera's. Nothing in the world is under the mouse
-  (no selection, no box, no held preview). The overlay boxes of the world aren't drawn.
-- Asking: one request in flight covers the chunks in view, in tiles of 32 x 32 chunks when there are more, nearest the camera's
-  centre first, at most 16 tiles. A tile is asked for when it comes into view and again 2 seconds after it was last asked for; at most
-  one request every 200 ms (the bridge drops the one still being sent). A pure function picks the next tile, with the time as an argument.
-- `Charts::clear` on a new session and on a change of surface.
+  `bright` 1 when visible, else 0.6; the character's dot has the colour (255, 168, 54) and a radius of `chart_player_circle_size` tiles, read from the
+  dump's `utility-constants` `default.chart` (3 when it isn't there). The scene and the focus use the character's
+  position, and `viewport * 0.5 / (32 * MIN_ZOOM)` as the half extent, in place of the camera's. `game.hovered` is None, as are the held
+  preview and the mark under the mouse. No `BoxInstance`s are passed to the renderer; `set_overlay` (the death screen) stays as it is.
+- `map_view.rs`: `pub fn quads(charts: &Charts, centre: DVec2, pixels_per_tile: f64, rect: [u32; 4], dark: bool) -> Vec<ChartQuad>`, the held chunks that
+  touch `rect`, whose middle shows `centre`; `dark` false gives every chunk `bright` 1. `pub fn area(centre: DVec2, pixels_per_tile: f64, rect: [u32; 4]) -> Area`,
+  the chunks it shows. The minimap uses both too.
+- Asking, each frame while `shows_chart()`: `asker.next(area, now)`, and `charts.request` of what it gives.
+- Dragging with the middle button stays, though the game has none.
 - Logs: `map: open`, `map: closed`.
-- The input script needs nothing new: `tap` of the map key and the wheel exist already; check, and say so in the report if they don't.
+- The input script needs nothing new: `tap zoom-in` and `tap zoom-out` are one notch of the wheel, and a `shift` step before them makes it Shift + wheel.
 
-Tests: `unpack` of a hand-made picture, of rubbish, of a stream of 2047 and of 2049 bytes; slots reused when full; `take` in each of its cases; the
-request's cut and stamps; the next tile's order and times; the camera: open, zoom, close gives the old zoom exactly, the limits, the steps;
-the quads share edges at zooms 0.25, 0.157 and 1/256; a GPU test like `ui_pass`'s (ignored as those are).
+Tests: the camera: open, zoom, close gives the old zoom exactly, the limits, the steps; the quads share edges at zooms 0.25, 0.157 and 1/256; `area` at
+the same zooms; the dot's radius from a small dump.
 
-## MC2: the minimap (after MC1, same branch)
+## MC2: the minimap (after MC1c, same branch)
+
+Files: `app/src/minimap.rs` (new), `app/src/main.rs`, `app/src/tooltip.rs`.
 
 - `app/src/minimap.rs` (new): `Layout::new(window: (u32, u32), scale: f64) -> Layout` with the frame, 240 x 240 times scale at the top right corner, and the picture,
   224 x 224 in its middle; `hit(mouse) -> bool` (the whole frame). Drawn with the style `minimap_frame`, and under the mouse
   `minimap_slot`'s hovered graphics, as the other windows draw frames.
-- Shown in the world, and on the map while the chart isn't (`!shows_chart()`), when `bar_shown()`. Not under open windows that
-  cover it: its place in the list of quads is right before `self.bar`, and its panel is drawn right after its own frame.
+- Shown in the world, and on the map while the chart isn't (`!shows_chart()`), when `bar_shown()`. Its quads come right
+  after `area_border`'s and before `inventory`'s, so that every window covers it, and its panel right after its own frame (the number for `set_charts`).
 - It shows the character's surroundings, never darkened (`bright` 1), at zoom 1/64 at the start. Shift + wheel over it steps by 2^(1/3) between 1/1024 and 1/16, counted in notches;
-  the world's zoom doesn't move then. The wheel without Shift over it zooms the world, as in the game.
-- The dot is the character's, with a radius of `3 * pixels per tile`, at least 1.5 pixels.
-- A left click on it opens the map, as the key does. A press on it never reaches the world.
-- The tooltip: the title of the game's own words for it with the map key, and the line about zooming; find the keys in `core.cfg` and name them in the report.
-- It asks with the same function as the map view, for its own area; while the chart shows it asks for nothing.
+  the world's zoom doesn't move then. Pixels a tile are `32 * zoom * scale`, so it shows the same area at every interface scale. The wheel without Shift over it zooms the world, as in the game.
+- The dot is the character's, with a radius of `3 * pixels per tile`, at least `1.5 * scale` pixels.
+- A left click on it opens the map, as the key does. It is part of `interface_point` when no window covers it, and its wheel and clicks are taken where
+  `bar_input` is, returning true. A held blueprint book keeps Shift + wheel, as now.
+- The tooltip is one word, `[gui-side-menu] map` of `core.cfg`: split at the literal `\\n`. First line: the text before ` (`, with the map key as the shortcut
+  bar's tooltips show theirs (`DarkTitle`). Second line: `__CONTROL_KEY_SHIFT__` and the part between `__CONTROL_STYLE_BEGIN__` and `__CONTROL_STYLE_END__` in the key's blue, the
+  rest plain. A new `Subject::Minimap`; if no part can show two colours in a line, add one.
+- It asks with `Asker` and `request` as the map view does, for its own area, with an `Asker` of its own; while the chart shows it asks for nothing.
 
 Tests: the layout at scales 1 and 2, `hit`, the zoom's limits and exact return, the wheel with and without Shift, the click.
