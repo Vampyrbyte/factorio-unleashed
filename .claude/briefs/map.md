@@ -35,7 +35,7 @@ and shortcut bar stay. At the right: the research box, the small buttons, "Add t
 **The minimap** (in the world, and zoomed in from the map): at the right edge under the research box and the small
 buttons. The frame is 240 pixels square (`minimap_frame`), the picture 224, starting at half a pixel a tile (448 tiles).
 Nothing is darkened on it. The character is a small orange dot. A click opens the map at the character, not at
-the point clicked. The mouse over it gives an orange edge and the tooltip "Map (Tab)", "Shift + Mouse wheel to zoom in and out." The wheel
+the point clicked; with the map open and zoomed in, a click closes the map. The mouse over it gives an orange edge and the tooltip "Map (Tab)", "Shift + Mouse wheel to zoom in and out." The wheel
 alone zooms the world. Shift + wheel zooms the minimap by 2^(1/3) a step, centred on the character, from 1/64 (half a pixel a
 tile) down to 1/1024 and up to about 1/16.
 
@@ -146,8 +146,8 @@ impl Asker {
   squared distance to the view's, ties by lower (ty, tx)): together they are as many chunks as there are slots.
 - The area asked for is the tile cut to `view`. A tile is due when it was never asked for, when the area is not within the one asked for last, or 4 seconds
   after it was last asked for. Never-asked and grown ones go first, then the one asked for longest ago; ties by nearness.
-- A request is in flight until each chunk of its area has been answered, or 1 second has passed (a full one takes the bridge about
-  0.4 s). The next is given only then, and at least 0.2 s after the last.
+- A request is in flight until each chunk of its area has been answered, or 1 second has passed without an answer (a full one takes the
+  bridge about 0.6 s, longer in a slow game). The next is given only then, and at least 0.2 s after the last.
 
 Tests: `unpack` of a hand-made picture, of rubbish, of a stream of 2047 and of 2049 bytes; slots reused when full; `take` in each of its cases; the
 request's cut, order and stamps; `Asker`: the order, a view that grows, the 4 seconds, in flight until answered, the 1 second.

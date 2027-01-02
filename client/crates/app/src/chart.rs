@@ -126,9 +126,8 @@ impl Charts {
         self.slots.iter_mut().for_each(|s| *s = None);
     }
 
-    /// The chunk's entry, if it is held. Nothing in the map view asks for one chunk (it walks `held`), so it is the
-    /// minimap's and the tests' to use.
-    #[allow(dead_code)]
+    /// The chunk's entry, if it is held (the maps walk [`Charts::held`]).
+    #[cfg(test)]
     pub fn get(&self, cx: i32, cy: i32) -> Option<&Entry> {
         self.entries.get(&(cx, cy))
     }
@@ -214,7 +213,7 @@ fn chunks([x1, y1, x2, y2]: Area) -> HashSet<(i32, i32)> {
 struct Due {
     /// 0 for a tile never asked, or whose area grew; 1 for one asked 4 seconds or more ago.
     group: u8,
-    /// When the tile was last asked (0 for group 0).
+    /// When the tile was last asked (before everything for one never asked).
     since: f64,
     /// Squared distance to the view's middle (doubled units), then the tile's `ty` and `tx`.
     near: (i64, i32, i32),
@@ -228,7 +227,8 @@ struct Due {
 pub struct Asker {
     /// Each tile's last asked area and when it was asked (seconds).
     asked: HashMap<(i32, i32), (Area, f64)>,
-    /// The request in flight: its chunks still to answer, and when it was sent.
+    /// The request in flight: its chunks still to answer, and when it was sent or last answered (a slow game may take
+    /// longer than `FLIGHT` for all of it, and the bridge drops what is left when the next request comes).
     flight: Option<(HashSet<(i32, i32)>, f64)>,
     /// When the last request was sent.
     last: Option<f64>,
@@ -237,7 +237,7 @@ pub struct Asker {
 impl Asker {
     /// The next area to ask for at `now` (seconds), of what `view` shows, or None. What it gives counts as asked.
     pub fn next(&mut self, view: Area, now: f64) -> Option<Area> {
-        let flying = self.flight.as_ref().is_some_and(|(pending, sent)| !pending.is_empty() && now - sent < FLIGHT);
+        let flying = self.flight.as_ref().is_some_and(|(pending, heard)| !pending.is_empty() && now - heard < FLIGHT);
         if flying {
             return None;
         }
@@ -277,17 +277,21 @@ impl Asker {
                         }
                         (1, at)
                     }
-                    _ => (0, 0.0),
+                    // One that grew waits its turn among the new ones, so that the nearest can't hold up the others.
+                    Some(&(_, at)) => (0, at),
+                    None => (0, f64::NEG_INFINITY),
                 };
                 Some(Due { group, since, near: (d, ty, tx), tile, area })
             })
             .min_by(|a, b| a.group.cmp(&b.group).then(a.since.total_cmp(&b.since)).then(a.near.cmp(&b.near)))
     }
 
-    /// An answer for chunk `cx`, `cy` came: it is no longer waited for.
-    pub fn answered(&mut self, cx: i32, cy: i32) {
-        if let Some((pending, _)) = &mut self.flight {
-            pending.remove(&(cx, cy));
+    /// An answer for chunk `cx`, `cy` came at `now` (seconds): it is no longer waited for.
+    pub fn answered(&mut self, cx: i32, cy: i32, now: f64) {
+        if let Some((pending, heard)) = &mut self.flight {
+            if pending.remove(&(cx, cy)) {
+                *heard = now;
+            }
             if pending.is_empty() {
                 self.flight = None;
             }
@@ -443,11 +447,11 @@ mod tests {
         );
     }
 
-    /// Answers every chunk of `area`.
+    /// Answers every chunk of `area` (at time 0: a request with nothing left to answer is over whenever it was).
     fn answer_all(a: &mut Asker, [x1, y1, x2, y2]: Area) {
         for cy in y1..=y2 {
             for cx in x1..=x2 {
-                a.answered(cx, cy);
+                a.answered(cx, cy, 0.0);
             }
         }
     }
@@ -525,9 +529,34 @@ mod tests {
         let mut a = Asker::default();
         a.next([0, 0, 63, 0], 0.0);
         // Only some of the first area's chunks answered: it is still in flight.
-        a.answered(0, 0);
+        a.answered(0, 0, 0.1);
         assert_eq!(a.next([0, 0, 63, 0], 0.5), None);
         answer_all(&mut a, [0, 0, 31, 0]);
         assert_eq!(a.next([0, 0, 63, 0], 0.5), Some([32, 0, 63, 0]));
+    }
+
+    #[test]
+    fn a_request_still_being_answered_is_not_cut_off() {
+        let mut a = Asker::default();
+        let view = [0, 0, 63, 0];
+        a.next(view, 0.0);
+        a.answered(0, 0, 0.8);
+        a.answered(1, 0, 1.6);
+        assert_eq!(a.next(view, 2.5), None, "the last answer is less than a second old");
+        a.answered(40, 0, 2.5);
+        assert_eq!(a.next(view, 2.6), Some([32, 0, 63, 0]), "silent for a second; other chunks' answers don't count");
+    }
+
+    #[test]
+    fn tiles_that_keep_growing_take_turns() {
+        let mut a = Asker::default();
+        // A view two tiles wide that grows down by a chunk each time: both tiles are due each time.
+        let mut order = Vec::new();
+        for n in 0..4 {
+            let area = a.next([0, 0, 63, n], f64::from(n)).expect("a tile is due");
+            order.push(area[0] / CHUNK);
+            answer_all(&mut a, area);
+        }
+        assert_eq!(order, [0, 1, 0, 1]);
     }
 }

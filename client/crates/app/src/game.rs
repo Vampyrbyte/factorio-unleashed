@@ -636,8 +636,9 @@ impl Game {
                         ServerMsg::Clip(clip) => self.area.answer(clip.as_ref().clone()),
                         // A chart answers the map's ask, whatever it holds (a picture that doesn't unpack too).
                         ServerMsg::Chart(chart) => {
-                            self.asker.answered(chart.cx, chart.cy);
-                            self.minimap_asker.answered(chart.cx, chart.cy);
+                            let heard = self.chart_clock.elapsed().as_secs_f64();
+                            self.asker.answered(chart.cx, chart.cy, heard);
+                            self.minimap_asker.answered(chart.cx, chart.cy, heard);
                             if let Some((slot, pixels)) = self.charts.take(chart) {
                                 renderer.upload_chart(slot, &pixels);
                             }
