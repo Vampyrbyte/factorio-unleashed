@@ -240,7 +240,7 @@ def main():
     except BlockingIOError:
         sys.exit(f"another capture run holds {look.LOCK}; try again when it's done")
 
-    game_csv = capture.INSTANCE / "write" / "script-output" / "capture" / "hands.csv"
+    game_csv = capture.instance_dir(args) / "write" / "script-output" / "capture" / "hands.csv"
     with capture.session(args), SideBySide(args.output, capture.log) as windows:
         for scene in spec.get("scenes", []):
             capture.paint_scene(args, scene["name"], scene["at"])

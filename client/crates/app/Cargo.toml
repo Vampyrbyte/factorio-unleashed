@@ -8,6 +8,7 @@ repository.workspace = true
 [dependencies]
 unleashed-render = { path = "../render" }
 winit.workspace = true
+smithay-clipboard.workspace = true
 pollster.workspace = true
 anyhow.workspace = true
 log.workspace = true

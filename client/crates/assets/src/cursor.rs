@@ -81,6 +81,73 @@ pub fn corner_places(b: [f64; 4], shift: [f32; 2]) -> [((f64, f64), f32); 4] {
     out
 }
 
+/// The border colours of the area tools, from their prototypes' selection tools (see [`AreaBorders::from_dump`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AreaBorders {
+    /// The copy tool's border (`copy-paste-tool`'s `select`).
+    pub copy: [f32; 4],
+    /// The cut tool's border (`cut-paste-tool`'s `select`).
+    pub cut: [f32; 4],
+    /// The deconstruction planner's border (its `select`).
+    pub deconstruct: [f32; 4],
+    /// The border with Shift, which unmarks (the planner's `alt_select`).
+    pub unmark: [f32; 4],
+    /// The blueprint's border (the blueprint's `select`).
+    pub blueprint: [f32; 4],
+    /// The blueprint's border with Shift (its `alt_select`).
+    pub blueprint_shift: [f32; 4],
+    /// The upgrade planner's border (its `select`).
+    pub upgrade: [f32; 4],
+    /// The upgrade planner's border with Shift, which takes the marks off (its `alt_select`).
+    pub upgrade_cancel: [f32; 4],
+    /// The upgrade planner's border for a downgrade (its `reverse_select`).
+    pub downgrade: [f32; 4],
+}
+
+impl Default for AreaBorders {
+    /// White for each, as the game draws a tool whose border the dump doesn't give.
+    fn default() -> Self {
+        Self {
+            copy: [1.0; 4],
+            cut: [1.0; 4],
+            deconstruct: [1.0; 4],
+            unmark: [1.0; 4],
+            blueprint: [1.0; 4],
+            blueprint_shift: [1.0; 4],
+            upgrade: [1.0; 4],
+            upgrade_cancel: [1.0; 4],
+            downgrade: [1.0; 4],
+        }
+    }
+}
+
+impl AreaBorders {
+    /// The colours from the dump: `border_color` of each tool's `select` (or `alt_select` for the unmarking one, and
+    /// `reverse_select` for the downgrade), read from its prototype's type and name. A colour that is missing stays
+    /// white.
+    pub fn from_dump(dump: &Value) -> Self {
+        let border = |kind: &str, name: &str, field: &str| {
+            dump.get(kind)
+                .and_then(|k| k.get(name))
+                .and_then(|p| p.get(field))
+                .and_then(|f| f.get("border_color"))
+                .and_then(crate::building::colour)
+        };
+        let white = Self::default();
+        Self {
+            copy: border("copy-paste-tool", "copy-paste-tool", "select").unwrap_or(white.copy),
+            cut: border("copy-paste-tool", "cut-paste-tool", "select").unwrap_or(white.cut),
+            deconstruct: border("deconstruction-item", "deconstruction-planner", "select").unwrap_or(white.deconstruct),
+            unmark: border("deconstruction-item", "deconstruction-planner", "alt_select").unwrap_or(white.unmark),
+            blueprint: border("blueprint", "blueprint", "select").unwrap_or(white.blueprint),
+            blueprint_shift: border("blueprint", "blueprint", "alt_select").unwrap_or(white.blueprint_shift),
+            upgrade: border("upgrade-item", "upgrade-planner", "select").unwrap_or(white.upgrade),
+            upgrade_cancel: border("upgrade-item", "upgrade-planner", "alt_select").unwrap_or(white.upgrade_cancel),
+            downgrade: border("upgrade-item", "upgrade-planner", "reverse_select").unwrap_or(white.downgrade),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::f32::consts::PI;
@@ -171,5 +238,55 @@ mod tests {
         assert!(CursorBox::from_dump_kind(&dump, "pair").is_none());
         dump["utility-sprites"]["default"]["cursor_box"]["pair"] = regular;
         assert!(CursorBox::from_dump_kind(&dump, "pair").is_some());
+    }
+
+    #[test]
+    fn area_borders_read_each_tool_and_scale_255_colours() {
+        let dump = json!({
+            "copy-paste-tool": {
+                "copy-paste-tool": {"select": {"border_color": [1, 1, 1]}},
+                "cut-paste-tool": {"select": {"border_color": [0, 0.5, 1]}}
+            },
+            "deconstruction-item": {
+                "deconstruction-planner": {
+                    "select": {"border_color": [255, 24, 24]},
+                    "alt_select": {"border_color": [255, 128, 0]}
+                }
+            }
+        });
+        let b = AreaBorders::from_dump(&dump);
+        assert_eq!(b.copy, [1.0; 4]);
+        assert_eq!(b.cut, [0.0, 0.5, 1.0, 1.0], "a colour of 0 to 1 is kept as it is");
+        assert_eq!(b.deconstruct, [1.0, 24.0 / 255.0, 24.0 / 255.0, 1.0]);
+        assert_eq!(b.unmark, [1.0, 128.0 / 255.0, 0.0, 1.0]);
+    }
+
+    #[test]
+    fn planner_borders_read_select_alt_select_and_reverse_select() {
+        let dump = json!({
+            "blueprint": {"blueprint": {
+                "select": {"border_color": [0, 1, 0]},
+                "alt_select": {"border_color": [1, 1, 0]}
+            }},
+            "upgrade-item": {"upgrade-planner": {
+                "select": {"border_color": [0, 1, 0.5]},
+                "alt_select": {"border_color": [255, 0, 0]},
+                "reverse_select": {"border_color": [1, 0.5, 0]}
+            }}
+        });
+        let b = AreaBorders::from_dump(&dump);
+        assert_eq!(b.blueprint, [0.0, 1.0, 0.0, 1.0]);
+        assert_eq!(b.blueprint_shift, [1.0, 1.0, 0.0, 1.0]);
+        assert_eq!(b.upgrade, [0.0, 1.0, 0.5, 1.0]);
+        assert_eq!(b.upgrade_cancel, [1.0, 0.0, 0.0, 1.0]);
+        assert_eq!(b.downgrade, [1.0, 0.5, 0.0, 1.0]);
+        assert_eq!(b.copy, [1.0; 4], "the others are as they were");
+    }
+
+    #[test]
+    fn area_borders_are_white_without_their_data() {
+        let b = AreaBorders::from_dump(&json!({"copy-paste-tool": {"copy-paste-tool": {"select": {}}}}));
+        assert_eq!(b, AreaBorders::default());
+        assert_eq!(AreaBorders::from_dump(&json!({})), AreaBorders::default());
     }
 }
