@@ -31,9 +31,16 @@ fn vs_main(
     @location(4) layer: u32,
     @location(5) tint: vec4<f32>,
     @location(6) invert: f32,
+    @location(7) turn: vec3<f32>,
 ) -> Out {
     let corner = vec2<f32>(f32(v == 1u || v == 4u || v == 5u), f32(v == 2u || v == 3u || v == 5u));
-    let px = at + size * corner;
+    let corner_px = at + size * corner;
+    // A turned quad turns its corners round the point `turn.yz` by the angle `turn.x`, clockwise on the screen (the
+    // y axis points down). Zero turns the corner nowhere.
+    let rel = corner_px - turn.yz;
+    let c = cos(turn.x);
+    let s = sin(turn.x);
+    let px = turn.yz + vec2<f32>(rel.x * c - rel.y * s, rel.x * s + rel.y * c);
     var out: Out;
     out.pos = vec4<f32>(px.x / screen.size.x * 2.0 - 1.0, 1.0 - px.y / screen.size.y * 2.0, 0.0, 1.0);
     out.uv = mix(uv_min, uv_max, corner);

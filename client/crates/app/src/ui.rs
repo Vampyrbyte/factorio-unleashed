@@ -503,7 +503,26 @@ impl Ui {
         colour: [f32; 4],
         outline: f32,
     ) {
+        self.text_turned(renderer, out, font, em, text, at, colour, outline, 0.0);
+    }
+
+    /// As [`Ui::text`], with the line turned round the point `at` by `angle` radians, clockwise on the screen. Zero
+    /// is no turn, and gives the same quads as [`Ui::text`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn text_turned(
+        &mut self,
+        renderer: &mut Renderer,
+        out: &mut Vec<UiQuad>,
+        font: &FontStyle,
+        em: f32,
+        text: &str,
+        at: TextAt,
+        colour: [f32; 4],
+        outline: f32,
+        angle: f32,
+    ) {
         let Some(line) = self.layout(&font.from, em, text) else { return };
+        let from = out.len();
         let (ax, ay) = (at.x as f32, at.y as f32);
         let left = match at.align {
             Align::Left => ax,
@@ -529,6 +548,7 @@ impl Ui {
             let at = [f64::from(x + glyph.left), f64::from(y + glyph.top), f64::from(glyph.w), f64::from(glyph.h)];
             out.push(quad(at, glyph.region, colour));
         }
+        turn_quads(&mut out[from..], angle, at);
     }
 
     /// The glyph's picture for `ch` at `px` pixels from face `face` of the font `from`, rasterised and added to the
@@ -707,6 +727,17 @@ fn raster_glyph(face: &FontVec, px: f32, ch: char) -> Option<(Vec<u8>, f32, f32,
     Some((rgba, x0, y0, w, h))
 }
 
+/// Turns the quads of one line round its own point `at` by `angle` radians (clockwise on the screen). Zero leaves them
+/// as they are, so an untuned line's quads are the same as before.
+fn turn_quads(quads: &mut [UiQuad], angle: f32, at: TextAt) {
+    if angle == 0.0 {
+        return;
+    }
+    for quad in quads {
+        quad.turn = [angle, at.x as f32, at.y as f32];
+    }
+}
+
 /// A rectangle grown or shrunk by a piece's outer shifts (top, right, bottom and left, in pixels at
 /// interface scale 1; a plus is down or right). Measured: a slot's glow, shifted by 4, starts right at the slot's
 /// visible edge, 2 pixels further in than sheet pixels at the picture's scale of 0.5 would put it.
@@ -719,7 +750,14 @@ fn outer(at: [f64; 4], shift: [f32; 4], scale: f64) -> [f64; 4] {
 fn quad(rect: [f64; 4], region: UiRegion, tint: [f32; 4]) -> UiQuad {
     let (x0, y0) = (rect[0].round(), rect[1].round());
     let (x1, y1) = ((rect[0] + rect[2]).round(), (rect[1] + rect[3]).round());
-    UiQuad { at: [x0 as f32, y0 as f32], size: [(x1 - x0) as f32, (y1 - y0) as f32], region, tint, invert: false }
+    UiQuad {
+        at: [x0 as f32, y0 as f32],
+        size: [(x1 - x0) as f32, (y1 - y0) as f32],
+        region,
+        tint,
+        invert: false,
+        turn: [0.0; 3],
+    }
 }
 
 /// The three parts of an axis: the start, the middle, the end, each as (sheet start, sheet length) in pixels.
@@ -1234,5 +1272,21 @@ mod tests {
         // The edges are rounded, not the sizes: 10.4 to 14.8 is 10 to 15, 20.6 to 24.2 is 21 to 24.
         let q = quad([10.4, 20.6, 4.4, 3.6], region, WHITE);
         assert_eq!((q.at, q.size), ([10.0, 21.0], [5.0, 3.0]));
+    }
+
+    #[test]
+    fn a_line_turns_all_its_quads_round_its_point_and_zero_turns_none() {
+        let region = UiRegion { layer: 0, uv_min: [0.0; 2], uv_max: [1.0; 2] };
+        let quads = || vec![quad([1.0, 2.0, 3.0, 4.0], region, WHITE), quad([5.0, 6.0, 7.0, 8.0], region, WHITE)];
+        let at = TextAt { x: 3.0, y: 4.0, align: Align::Left, middle: true };
+        let mut untouched = quads();
+        turn_quads(&mut untouched, 0.0, at);
+        assert_eq!(untouched, quads(), "zero is no turn: the same quads as an untuned line");
+        let mut turned = quads();
+        turn_quads(&mut turned, std::f32::consts::FRAC_PI_2, at);
+        for (q, plain) in turned.iter().zip(quads()) {
+            assert_eq!(q.turn, [std::f32::consts::FRAC_PI_2, 3.0, 4.0]);
+            assert_eq!((q.at, q.size), (plain.at, plain.size), "the turn is all the helper changes");
+        }
     }
 }

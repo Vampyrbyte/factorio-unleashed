@@ -30,6 +30,9 @@ pub struct UiQuad {
     pub tint: [f32; 4],
     /// Turns the picture's colours round (`1 - rgb`, alpha kept) before the tint: a shortcut that can't be used.
     pub invert: bool,
+    /// The turn: an angle in radians (clockwise on the screen) and the window point it turns round. `[0.0; 3]` is no
+    /// turn.
+    pub turn: [f32; 3],
 }
 
 /// One quad as the vertex buffer holds it (one instance per quad).
@@ -43,6 +46,7 @@ struct UiInstance {
     layer: u32,
     tint: [f32; 4],
     invert: f32,
+    turn: [f32; 3],
 }
 
 /// The window's size, for the shader's pixels to clip space (padded to 16 bytes).
@@ -53,7 +57,7 @@ struct Screen {
     _pad: [f32; 2],
 }
 
-const ATTRIBUTES: [wgpu::VertexAttribute; 7] = wgpu::vertex_attr_array![
+const ATTRIBUTES: [wgpu::VertexAttribute; 8] = wgpu::vertex_attr_array![
     0 => Float32x2,
     1 => Float32x2,
     2 => Float32x2,
@@ -61,6 +65,7 @@ const ATTRIBUTES: [wgpu::VertexAttribute; 7] = wgpu::vertex_attr_array![
     4 => Uint32,
     5 => Float32x4,
     6 => Float32,
+    7 => Float32x3,
 ];
 
 pub(crate) struct UiPass {
@@ -312,6 +317,7 @@ impl UiPass {
                 layer: q.region.layer,
                 tint: q.tint,
                 invert: if q.invert { 1.0 } else { 0.0 },
+                turn: q.turn,
             })
             .collect();
         let bytes: &[u8] = bytemuck::cast_slice(&instances);
@@ -423,7 +429,7 @@ mod tests {
 
     /// A quad of the 16 x 16 picture at (8, 8).
     fn quad_at(region: UiRegion, x: f32, y: f32) -> UiQuad {
-        UiQuad { at: [x, y], size: [16.0, 16.0], region, tint: [1.0; 4], invert: false }
+        UiQuad { at: [x, y], size: [16.0, 16.0], region, tint: [1.0; 4], invert: false, turn: [0.0; 3] }
     }
 
     /// Checks a quad of a half-red, half-clear picture at (8, 8) over a white 64 x 64 capture: the red half is
@@ -476,6 +482,28 @@ mod tests {
 
     #[test]
     #[ignore = "needs a GPU"]
+    fn a_turned_quad_turns_round_its_point() {
+        let mut renderer = Renderer::new_offscreen((64, 64)).expect("a Vulkan adapter");
+        let (view, sprite) = white(&mut renderer);
+        let sprites = std::slice::from_ref(&sprite);
+        let base = renderer.capture(&view, sprites, &[]).expect("an undrawn capture");
+        let region = halves(&mut renderer, [200, 10, 30, 255], [0, 0, 0, 0]);
+        // The quad of (8, 8) to (24, 24) turned a quarter clockwise round its middle: its red left half is now the
+        // top half, rows 8 to 15, and the clear half the bottom.
+        let mut quad = quad_at(region, 8.0, 8.0);
+        quad.turn = [std::f32::consts::FRAC_PI_2, 16.0, 16.0];
+        renderer.set_ui(&[quad]);
+        let over = renderer.capture(&view, sprites, &[]).expect("a capture with the quad");
+        let pixel = |c: &[u8], x: usize, y: usize| c[(y * 64 + x) * 4..(y * 64 + x) * 4 + 3].to_vec();
+        assert_eq!(pixel(&over, 12, 10), [200, 10, 30], "the red half is on top");
+        assert_eq!(pixel(&over, 20, 12), [200, 10, 30], "across the top");
+        assert_eq!(pixel(&over, 12, 20), pixel(&base, 12, 20), "the clear half is at the bottom");
+        assert_eq!(pixel(&over, 20, 20), pixel(&base, 20, 20), "and across it");
+        renderer.set_ui(&[]);
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
     fn quads_are_drawn_the_same_at_night() {
         let mut renderer = Renderer::new_offscreen((64, 64)).expect("a Vulkan adapter");
         // A table that changes every colour to black: the scene goes black, the interface must not.
@@ -502,7 +530,8 @@ mod tests {
         let (view, sprite) = white(&mut renderer);
         let sprites = std::slice::from_ref(&sprite);
         let base = renderer.capture(&view, sprites, &[]).expect("an undrawn capture");
-        renderer.set_ui(&[UiQuad { at: [8.0, 8.0], size: [8.0, 8.0], region, tint: [1.0; 4], invert: false }]);
+        let quad = UiQuad { at: [8.0, 8.0], size: [8.0, 8.0], region, tint: [1.0; 4], invert: false, turn: [0.0; 3] };
+        renderer.set_ui(&[quad]);
         let over = renderer.capture(&view, sprites, &[]).expect("a capture with the quad");
         for (i, px) in over.as_chunks::<4>().0.iter().enumerate() {
             let (x, y) = (i % 64, i / 64);

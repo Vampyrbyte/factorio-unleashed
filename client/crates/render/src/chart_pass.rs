@@ -518,8 +518,14 @@ mod tests {
         renderer.upload_chart(0, &green);
         let red = renderer.add_ui_picture(16, 16, &[255, 0, 0, 255].repeat(256)).expect("room in the atlas");
         let blue = renderer.add_ui_picture(16, 16, &[0, 0, 255, 255].repeat(256)).expect("room in the atlas");
-        let ui_quad =
-            |region, at: f32| crate::UiQuad { at: [at, at], size: [16.0, 16.0], region, tint: [1.0; 4], invert: false };
+        let ui_quad = |region, at: f32| crate::UiQuad {
+            at: [at, at],
+            size: [16.0, 16.0],
+            region,
+            tint: [1.0; 4],
+            invert: false,
+            turn: [0.0; 3],
+        };
         renderer.set_ui(&[ui_quad(red, 0.0), ui_quad(blue, 8.0)]);
         let minimap = ChartPanel {
             rect: [0, 0, 32, 32],

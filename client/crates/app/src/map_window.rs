@@ -288,6 +288,7 @@ fn part(quad: &UiQuad, [x0, y0, x1, y1]: [f32; 4]) -> UiQuad {
         },
         tint: quad.tint,
         invert: quad.invert,
+        turn: quad.turn,
     }
 }
 
@@ -516,6 +517,7 @@ mod tests {
             region: UiRegion { layer: 3, uv_min: [uv[0], uv[1]], uv_max: [uv[2], uv[3]] },
             tint: [1.0; 4],
             invert: false,
+            turn: [0.0; 3],
         }
     }
 

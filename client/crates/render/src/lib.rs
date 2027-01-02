@@ -1306,7 +1306,14 @@ mod tests {
         let rect = [16.0, 16.0, 32.0, 32.0];
         let panel = Panel { after: 1, rect, centre: glam::DVec2::ZERO, pixels_per_tile: 32.0 };
         let region = renderer.add_ui_picture(1, 1, &[255, 255, 255, 255]).expect("a picture");
-        let quad = |at: [f32; 2], size: [f32; 2], tint: [f32; 4]| UiQuad { at, size, region, tint, invert: false };
+        let quad = |at: [f32; 2], size: [f32; 2], tint: [f32; 4]| UiQuad {
+            at,
+            size,
+            region,
+            tint,
+            invert: false,
+            turn: [0.0; 3],
+        };
         renderer.set_ui(&[
             quad([0.0, 0.0], [64.0, 64.0], [0.0, 1.0, 0.0, 1.0]),
             quad([24.0, 24.0], [16.0, 16.0], [0.0, 0.0, 1.0, 1.0]),
