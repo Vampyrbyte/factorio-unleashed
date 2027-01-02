@@ -130,6 +130,22 @@ Branch `auto/library` in both repos, from `auto/strings`. One after the other: L
 
 **Tests:** hits of the tabs, view buttons and places in all three views of a shelf; the heights in the list view with plenty of room (80 slots: 419 with 2 records, 511 with 3; 90 slots: 459 with 2); that no press in a library window gives `Put`, `Delete`, `Label` or `Page`; the key opens and closes; `slot_is_book`'s users with a shelf.
 
+### LB1b: the look, measured against the game's pictures
+
+`client/crates/app/src/{book_window,blueprint_window,planner_window}.rs`. One commit. 1 to 7 are for every book's window too, not only the library's. All numbers are interface pixels from the window's corner.
+
+1. **Panels:** the right side of a book's window has two framed panels (`inside_shallow_frame`): the one that is there (39 to 160), and one from 171 to the window's height less 12 with the hint band on top of it and the places in it. A shelf has one, from 39 to the height less 12; on it the `subheader_frame` from 39 to 75 (with the view buttons) and under that, 75 to 124, a flat dark fill (24, 24, 24) behind the tabs, in place of the `slot_strip`.
+2. **Places** have the look `inventory_slot` in place of `slot_button` (normal, hovered, selected), in all three views.
+3. **Pictures of pages** (list and grid): the item's picture and its icons are in a box of 64 in the middle of the square of 76, not in the whole square. In the slots view the box is 32 in the middle of the 40.
+4. **Icons on a book's picture** are smaller than on a blueprint's: each icon's rectangle in the 64 box, `[x, y, w, h]`, becomes `[32 + (x - 32) * 0.64, 29.5 + (y - 32) * 0.64, w * 0.64, h * 0.64]`. It holds for a book as a page and for the picture beside the path; whether an item is a book comes from its prototype's type (as `Game::planner_kind` has it), not from its name.
+5. **The picture beside the path** is in the box [460, 83, 64, 64].
+6. **The list's lines** go from 461 to the panel's right edge less 12, at 83 under the row's top: 1 high in (21, 21, 21) and 1 under it in (88, 88, 88). There is none under the last place.
+7. **Words:** a book without a name is "Blueprint book" (`blueprint-book` of `[gui-blueprint-library]`), on its line, on the lines of the books under it and in the header; nothing uses `unnamed-blueprint-book` any more. The header's title is always `blueprint-book`, in the library too; only the window's title is "Blueprint library" there. "Character" over the slots is in the font `default`, white.
+8. **The lines beside the picture in the library:** one too many now. The shelf takes the place of "Inventory: Character", so a book of the shelf has two lines (the shelf, the book), a book in it three. `names` holds no entry for the shelf; `lines()`, the window's height and `parent_ref` follow that.
+9. **The export button** has the picture `export_slot` in all three windows.
+
+**Tests:** the rectangles of 1, 3, 4 and 5; the lines of a library book at paths of 1 and 2 places, and the way back from them.
+
 ### LB2: the hand, and the cases
 
 `client/crates/app/src/{area,book_window,main}.rs`, `client/crates/protocol/src/lib.rs`, `tools/capture/cases.json`, `tools/capture/auto.py` if it checks step names. One commit for the client, one for the cases.
