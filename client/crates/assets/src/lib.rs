@@ -21,6 +21,7 @@ pub mod planners;
 pub mod power;
 pub mod running;
 pub mod shaders;
+pub mod shortcuts;
 pub mod smoke;
 pub mod tiles;
 pub mod wires;

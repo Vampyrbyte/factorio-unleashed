@@ -328,6 +328,8 @@ pub struct GuiDb {
     pub slider: Option<SliderStyle>,
     /// The `notched_double_slider` style (the request's slider), when it can be read.
     pub double_slider: Option<DoubleSliderStyle>,
+    /// The shortcut bar's buttons, in their order (see [`crate::shortcuts::from_dump`]).
+    pub shortcuts: Vec<crate::shortcuts::Shortcut>,
 }
 
 /// An equipment prototype's look in a grid: its type, its size in cells, its sprite (with its scale) and its two
@@ -1364,6 +1366,7 @@ impl GuiDb {
             db.bars.insert(name.clone(), BarStyle::from_merged(&merged(all, name), &sheet));
         }
         db.planners = PlannerDb::from_dump(dump);
+        db.shortcuts = crate::shortcuts::from_dump(dump);
         if no_group > 0 {
             log::warn!("gui: {no_group} item groups left out: no readable icon");
         }
@@ -2370,6 +2373,30 @@ mod tests {
         assert_eq!((high.x, high.y), (529, 0), "from the right slider button");
         assert!(s.high.hovered.base.as_ref().is_some_and(|p| p.y == 48), "the high button gives its own hovered set");
         assert!(GuiDb::from_dump(&json!({"gui-style": {"default": {}}})).double_slider.is_none());
+    }
+
+    #[test]
+    fn the_shortcut_bar_styles_are_buttons_and_its_shortcuts_are_read() {
+        let dump = json!({
+            "gui-style": {"default": {
+                "shortcut_bar_button": {"type": "button_style", "size": 40},
+                "shortcut_bar_button_blue": {"type": "button_style", "size": 40},
+                "shortcut_bar_button_red": {"type": "button_style", "parent": "shortcut_bar_button"},
+                "shortcut_bar_button_green": {"type": "button_style", "size": 40}
+            }},
+            "shortcut": {"undo": {
+                "type": "shortcut", "action": "undo", "icon": "__x__/undo.png", "icon_size": 56, "order": "a"
+            }}
+        });
+        let db = GuiDb::from_dump(&dump);
+        for style in
+            ["shortcut_bar_button", "shortcut_bar_button_blue", "shortcut_bar_button_red", "shortcut_bar_button_green"]
+        {
+            assert!(db.buttons.contains_key(style), "{style} is read as a button style");
+        }
+        assert_eq!(db.buttons["shortcut_bar_button_red"].size, [40.0, 40.0], "a child takes its parent's size");
+        assert_eq!(db.shortcuts.len(), 1);
+        assert_eq!(db.shortcuts[0].name, "undo");
     }
 
     /// The real dump's quickbar styles, icons and leftovers. Reads the dump named by the environment variable

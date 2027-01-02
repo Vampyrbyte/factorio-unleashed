@@ -41,6 +41,8 @@ pub struct Words {
     pub qualities: HashMap<String, Word>,
     /// Tile prototypes' names (the `tile` kind of the dump).
     pub tiles: HashMap<String, Word>,
+    /// Shortcut prototypes' names and descriptions (the `shortcut` kind of the dump).
+    pub shortcuts: HashMap<String, Word>,
     pub ui: HashMap<(String, String), String>,
 }
 
@@ -96,6 +98,7 @@ impl Words {
             technologies: kind_words(value, "technology", &linked),
             qualities: kind_words(value, "quality", &linked),
             tiles: kind_words(value, "tile", &linked),
+            shortcuts: kind_words(value, "shortcut", &linked),
             ui: HashMap::new(),
         }
     }
@@ -128,6 +131,11 @@ impl Words {
     /// A tile prototype's name in the language, or `name` itself when there is none.
     pub fn tile<'a>(&'a self, name: &'a str) -> &'a str {
         self.tiles.get(name).map_or(name, |w| w.name.as_str())
+    }
+
+    /// A shortcut prototype's name in the language, or `name` itself when there is none.
+    pub fn shortcut<'a>(&'a self, name: &'a str) -> &'a str {
+        self.shortcuts.get(name).map_or(name, |w| w.name.as_str())
     }
 
     /// A technology's name in the language, or `name` itself when there is none.
@@ -255,7 +263,8 @@ mod tests {
             "item-group": {"names": {"logistics": "Logistics"}, "descriptions": {}},
             "entity": {"names": {"pipe": "Pipe", "chest": 7}, "descriptions": {"chest": "Holds [item=gear]."}},
             "technology": {"names": {"automation-2": "Automation 2"}, "descriptions": {}},
-            "tile": {"names": {"concrete": "Concrete"}, "descriptions": {}}
+            "tile": {"names": {"concrete": "Concrete"}, "descriptions": {}},
+            "shortcut": {"names": {"copy-tool": "Copy"}, "descriptions": {"copy-tool": "Copies [item=gear]."}}
         })
     }
 
@@ -279,6 +288,9 @@ mod tests {
         assert_eq!(words.technology("pipe"), "pipe", "no technology: the name asked for");
         assert_eq!(words.tile("concrete"), "Concrete");
         assert_eq!(words.tile("pipe"), "pipe", "an entity's name is not a tile's");
+        assert_eq!(words.shortcut("copy-tool"), "Copy");
+        assert_eq!(words.shortcut("pipe"), "pipe", "no shortcut: the name asked for");
+        assert_eq!(words.shortcuts["copy-tool"].description, "Copies Gear.");
     }
 
     #[test]

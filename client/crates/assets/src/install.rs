@@ -246,10 +246,12 @@ fn cached_words_readable(path: &Path) -> bool {
     path.is_file() && load_dump(path).is_ok_and(|words| words_have_entities(&words))
 }
 
-/// Whether a joined words value has the `entity`, `technology`, `quality`, `virtual-signal` and `tile` kinds (see
-/// [`cached_words_readable`]).
+/// Whether a joined words value has the `entity`, `technology`, `quality`, `virtual-signal`, `tile` and `shortcut`
+/// kinds (see [`cached_words_readable`]).
 fn words_have_entities(words: &serde_json::Value) -> bool {
-    ["entity", "technology", "quality", "virtual-signal", "tile"].iter().all(|kind| words.get(kind).is_some())
+    ["entity", "technology", "quality", "virtual-signal", "tile", "shortcut"]
+        .iter()
+        .all(|kind| words.get(kind).is_some())
 }
 
 /// The data dump for this install and mod set: from the cache, or made now. `mods` is the
@@ -289,7 +291,18 @@ pub fn ensure_words(install: &Install, mods: &BTreeMap<String, String>, language
     }
     log::info!("prototype words: running factorio --dump-prototype-locale in {language}");
     let started = std::time::Instant::now();
-    let kinds = ["item", "recipe", "fluid", "item-group", "entity", "technology", "quality", "virtual-signal", "tile"];
+    let kinds = [
+        "item",
+        "recipe",
+        "fluid",
+        "item-group",
+        "entity",
+        "technology",
+        "quality",
+        "virtual-signal",
+        "tile",
+        "shortcut",
+    ];
     let files: Vec<String> = kinds.iter().map(|kind| format!("{kind}-locale.json")).collect();
     let joined = run_dump(install, "--dump-prototype-locale", Some(language), &files, |written| {
         let mut joined = serde_json::Map::new();
@@ -332,13 +345,23 @@ mod tests {
             "virtual-signal": {}
         });
         assert!(!words_have_entities(&no_tiles), "a cache from before the tiles is made again");
+        let no_shortcuts = serde_json::json!({
+            "item": {},
+            "entity": {},
+            "technology": {},
+            "quality": {},
+            "virtual-signal": {},
+            "tile": {}
+        });
+        assert!(!words_have_entities(&no_shortcuts), "a cache from before the shortcuts is made again");
         let new = serde_json::json!({
             "item": {},
             "entity": {"names": {"pipe": "Pipe"}},
             "technology": {},
             "quality": {},
             "virtual-signal": {},
-            "tile": {"names": {"concrete": "Concrete"}}
+            "tile": {"names": {"concrete": "Concrete"}},
+            "shortcut": {"names": {"copy-tool": "Copy"}}
         });
         assert!(words_have_entities(&new));
         assert!(!cached_words_readable(Path::new("/nonexistent/words-en.json")));
@@ -408,7 +431,7 @@ mod tests {
         let old = dir.join("old.json");
         write_whole(
             &good,
-            br#"{"item": {}, "entity": {}, "technology": {}, "quality": {}, "virtual-signal": {}, "tile": {}}"#,
+            br#"{"item": {}, "entity": {}, "technology": {}, "quality": {}, "virtual-signal": {}, "tile": {}, "shortcut": {}}"#,
         )
         .unwrap();
         write_whole(&bad, b"{\"item\": ").unwrap();
@@ -419,6 +442,13 @@ mod tests {
         let no_signals = dir.join("no-signals.json");
         write_whole(&no_signals, br#"{"item": {}, "entity": {}, "technology": {}, "quality": {}}"#).unwrap();
         assert!(!cached_words_readable(&no_signals), "a file without virtual signals is made again");
+        let no_shortcuts = dir.join("no-shortcuts.json");
+        write_whole(
+            &no_shortcuts,
+            br#"{"item": {}, "entity": {}, "technology": {}, "quality": {}, "virtual-signal": {}, "tile": {}}"#,
+        )
+        .unwrap();
+        assert!(!cached_words_readable(&no_shortcuts), "a file without shortcuts is made again");
         assert!(!cached_words_readable(&dir.join("missing.json")));
         std::fs::remove_dir_all(&dir).unwrap();
     }
