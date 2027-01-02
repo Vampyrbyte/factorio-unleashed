@@ -4708,6 +4708,7 @@ impl App {
             if let Some(game) = self.game.as_mut() {
                 game.area.library_kept();
             }
+            self.book_put_sent();
             return;
         }
         if let Some(mut open) = self.blueprint.take() {
@@ -5991,9 +5992,8 @@ impl App {
             game.cancel_hand_wait();
         }
         self.blueprint_send(put);
-        if empty {
-            self.book_put_sent();
-        }
+        // After a swap too: what the hand holds then didn't come from the window's place.
+        self.book_put_sent();
         true
     }
 
@@ -6124,9 +6124,18 @@ impl App {
         }
         if self.book.as_ref().is_some_and(book_window::Open::in_library) {
             self.book_closed();
-        } else {
-            self.open_library();
+            return true;
         }
+        // An open blueprint window closes as Escape closes it: a new blueprint is let go, and a window that asks about
+        // its changes stays.
+        if let Some(mut open) = self.blueprint.take() {
+            let outcome = open.escape();
+            self.blueprint_outcome(open, outcome, true);
+            if self.blueprint.is_some() {
+                return true;
+            }
+        }
+        self.open_library();
         true
     }
 

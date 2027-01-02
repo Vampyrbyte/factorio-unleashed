@@ -960,7 +960,7 @@ impl Open {
                 Outcome::View(view)
             }
             Some(Hit::Shelf(slot)) if left && slot != self.slot => Outcome::Shelf(slot),
-            Some(Hit::Copy) if left && hand == HandItem::Empty && !self.root() => {
+            Some(Hit::Copy) if left && !self.root() => {
                 self.hand_from = None;
                 Outcome::Take(self.path.clone(), BookTake::Hand)
             }
@@ -1594,10 +1594,12 @@ impl<'a> Paint<'a, '_> {
             self.header(kind, width, &header_title);
             self.picture(open, book);
         }
+        if kind != Kind::Shelf
+            && let Some(frame_style) = gui.frames.get("subheader_frame")
+        {
+            self.plain(&frame_style.look, hint_band(frame));
+        }
         if kind == Kind::Book {
-            if let Some(frame_style) = gui.frames.get("subheader_frame") {
-                self.plain(&frame_style.look, hint_band(frame));
-            }
             self.hint(width, keys);
         }
         self.views(open, frame);
@@ -2976,6 +2978,7 @@ mod tests {
             // Copy takes a copy of the book itself, but a shelf has no book to copy.
             let copy = if open.root() { Outcome::Nothing } else { Outcome::Take(open.path.clone(), BookTake::Hand) };
             assert_eq!(open.press(Some(Hit::Copy), MouseButton::Left, none(), HandItem::Empty), copy);
+            assert_eq!(open.press(Some(Hit::Copy), MouseButton::Left, none(), HandItem::Other), copy, "a full hand too");
             assert_eq!(open.press(Some(Hit::Delete), MouseButton::Left, none(), HandItem::Empty), Outcome::Nothing);
             assert!(!open.asking, "the delete question is not asked");
             assert_eq!(open.press(Some(Hit::Upgrade), MouseButton::Left, none(), HandItem::Empty), Outcome::Nothing);
