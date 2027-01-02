@@ -1097,9 +1097,9 @@ impl App {
         Some(map_window::Layout::new(renderer.size(), window.scale_factor(), self.camera.shows_chart()))
     }
 
-    /// The map's window's hit at the last cursor point, while the window shows.
+    /// The map's window's hit at the last cursor point, while the window shows and no other window is open over it.
     fn map_window_point(&self) -> Option<map_window::Hit> {
-        if !self.map_window_shown() {
+        if !self.map_window_shown() || self.window_covers() {
             return None;
         }
         self.map_window_layout()?.hit((self.cursor.x, self.cursor.y))
@@ -1124,14 +1124,19 @@ impl App {
                 if let Some(history) = self.map_history.as_mut() {
                     history.push(place);
                 }
+                log_place("reset", place);
             }
             map_window::Hit::Back => match self.map_history.as_mut().and_then(|h| h.back()) {
-                Some(place) => self.map_go(place),
+                Some(place) => {
+                    self.map_go(place);
+                    log_place("back", place);
+                }
                 None => self.set_map(false),
             },
             map_window::Hit::Forward => {
                 if let Some(place) = self.map_history.as_mut().and_then(|h| h.forward()) {
                     self.map_go(place);
+                    log_place("forward", place);
                 }
             }
             map_window::Hit::Close => self.set_map(false),
@@ -1139,6 +1144,7 @@ impl App {
                 if !self.map_layers.remove(&layer) {
                     self.map_layers.insert(layer);
                 }
+                log::info!("map: {layer:?} {}", if self.map_layers.contains(&layer) { "on" } else { "off" });
             }
             map_window::Hit::Search | map_window::Hit::Layer(_) | map_window::Hit::Frame => {}
         }
@@ -3293,13 +3299,11 @@ impl App {
                 let window_view = inventory::View {
                     window: renderer.size(),
                     scale: window.scale_factor(),
-                    bar_height: quickbar_layout(
-                        bars,
-                        window.scale_factor(),
-                        self.opts.quickbar_rows,
-                        self.shortcuts.len(),
-                    )
-                    .bar()[3],
+                    bar_height: bar_room(
+                        renderer.size(),
+                        quickbar_layout(bars, window.scale_factor(), self.opts.quickbar_rows, self.shortcuts.len())
+                            .bar(),
+                    ),
                     main: &game.world.main_slots,
                     trash: &game.world.trash_slots,
                     filters: &game.world.main_filters,
@@ -3352,13 +3356,11 @@ impl App {
                 let chest_view = screen.filter(|_| !waiting && !equipment_on).map(|s| chest::View {
                     window: renderer.size(),
                     scale: window.scale_factor(),
-                    bar_height: quickbar_layout(
-                        bars,
-                        window.scale_factor(),
-                        self.opts.quickbar_rows,
-                        self.shortcuts.len(),
-                    )
-                    .bar()[3],
+                    bar_height: bar_room(
+                        renderer.size(),
+                        quickbar_layout(bars, window.scale_factor(), self.opts.quickbar_rows, self.shortcuts.len())
+                            .bar(),
+                    ),
                     main: &game.world.main_slots,
                     filters: &game.world.main_filters,
                     hand: &game.hand,
@@ -3397,13 +3399,11 @@ impl App {
                     (Some(grid), Some(db), Some(words)) => Some(equipment::View {
                         window: renderer.size(),
                         scale: window.scale_factor(),
-                        bar_height: quickbar_layout(
-                            bars,
-                            window.scale_factor(),
-                            self.opts.quickbar_rows,
-                            self.shortcuts.len(),
-                        )
-                        .bar()[3],
+                        bar_height: bar_room(
+                            renderer.size(),
+                            quickbar_layout(bars, window.scale_factor(), self.opts.quickbar_rows, self.shortcuts.len())
+                                .bar(),
+                        ),
                         main: &game.world.main_slots,
                         filters: &game.world.main_filters,
                         hand: &game.hand,
@@ -3430,13 +3430,11 @@ impl App {
                 let chooser_view = chooser_on.then(|| chooser::View {
                     window: renderer.size(),
                     scale: window.scale_factor(),
-                    bar_height: quickbar_layout(
-                        bars,
-                        window.scale_factor(),
-                        self.opts.quickbar_rows,
-                        self.shortcuts.len(),
-                    )
-                    .bar()[3],
+                    bar_height: bar_room(
+                        renderer.size(),
+                        quickbar_layout(bars, window.scale_factor(), self.opts.quickbar_rows, self.shortcuts.len())
+                            .bar(),
+                    ),
                     pages: &self.chooser_pages,
                     panel: &self.chooser_panel,
                     cursor: self.cursor_inside.then_some((self.cursor.x, self.cursor.y)),
@@ -3448,13 +3446,11 @@ impl App {
                     (Some(open), Some(slot), Some(gui)) => Some(picker::View {
                         size: renderer.size(),
                         scale: window.scale_factor(),
-                        bar_height: quickbar_layout(
-                            bars,
-                            window.scale_factor(),
-                            self.opts.quickbar_rows,
-                            self.shortcuts.len(),
-                        )
-                        .bar()[3],
+                        bar_height: bar_room(
+                            renderer.size(),
+                            quickbar_layout(bars, window.scale_factor(), self.opts.quickbar_rows, self.shortcuts.len())
+                                .bar(),
+                        ),
                         slot,
                         source: open.source,
                         items: &self.picker_items[open.source.index()],
@@ -3505,13 +3501,11 @@ impl App {
                     (Some(open), Some((_, slot, taken)), Some(gui)) => Some(picker::View {
                         size: renderer.size(),
                         scale: window.scale_factor(),
-                        bar_height: quickbar_layout(
-                            bars,
-                            window.scale_factor(),
-                            self.opts.quickbar_rows,
-                            self.shortcuts.len(),
-                        )
-                        .bar()[3],
+                        bar_height: bar_room(
+                            renderer.size(),
+                            quickbar_layout(bars, window.scale_factor(), self.opts.quickbar_rows, self.shortcuts.len())
+                                .bar(),
+                        ),
                         slot: *slot,
                         source: picker::Source::Items,
                         items: &self.picker_items[picker::Source::Items.index()],
@@ -4167,10 +4161,21 @@ fn equipment_lines(game: &Game, grid: &Grid) -> Vec<equipment::Line> {
     equipment::info_lines(grid, equipment::has_movement(grid, &gui.equipment), &text, joule, watt)
 }
 
+/// Logs the place a button of the map's title bar went to.
+fn log_place(what: &str, place: map_window::Place) {
+    log::info!("map: {what} to {:.1},{:.1} at {:.4}", place.centre.x, place.centre.y, place.zoom);
+}
+
 /// The window size the bars are laid out in: the window's own, or while the map's window shows, its height less 12
 /// interface pixels, since the map's hole stands 12 above the window's bottom and the bars stand on its lower edge.
 fn bar_window(size: (u32, u32), scale: f64, map: bool) -> (u32, u32) {
     if map { (size.0, size.1.saturating_sub((12.0 * scale).round() as u32)) } else { size }
+}
+
+/// The height the bar `bar` takes from the bottom of a window of `size` pixels: its own, and the 12 interface pixels
+/// under it while the map's window shows (see `bar_window`). The other windows stand above it.
+fn bar_room(size: (u32, u32), bar: [f64; 4]) -> f64 {
+    f64::from(size.1) - bar[1]
 }
 
 /// The quickbar's layout in a window of `window` pixels at `scale`, with `rows` rows, beside a shortcut bar of
@@ -4370,7 +4375,7 @@ impl App {
             window.scale_factor(),
             game.world.main_slots.len() as u32,
             game.world.trash_slots.len() as u32,
-            bar[3],
+            bar_room(renderer.size(), bar),
             self.inventory.crafting_pages().len(),
         ))
     }
@@ -4400,7 +4405,7 @@ impl App {
             renderer.size(),
             window.scale_factor(),
             game.world.main_slots.len() as u32,
-            bar[3],
+            bar_room(renderer.size(), bar),
             machine.as_ref(),
             &Parts::of(screen),
             game.world.screen_slots.len() as u32,
@@ -7155,7 +7160,7 @@ impl App {
         )
         .bar();
         let shape = crafting::Shape::full(self.chooser_pages.pages().len());
-        Some((chooser::window(renderer.size(), scale, bar[3], shape), scale))
+        Some((chooser::window(renderer.size(), scale, bar_room(renderer.size(), bar), shape), scale))
     }
 
     /// The chooser's hit at the cursor, while it is shown.
@@ -7338,7 +7343,7 @@ impl App {
             renderer.size(),
             scale,
             game.world.main_slots.len() as u32,
-            bar[3],
+            bar_room(renderer.size(), bar),
             grid,
             lines.len(),
             self.equipment_widths.logistics,
@@ -8923,6 +8928,14 @@ mod tests {
         assert_eq!(hand_line(&plain, &plain, &[]), None);
         let turned = Hand { dir: 4, ..plain.clone() };
         assert_eq!(hand_line(&plain, &turned, &[]), None, "a turn isn't logged");
+    }
+
+    #[test]
+    fn the_bars_room_grows_by_the_maps_lower_edge() {
+        let size = (1280, 720);
+        let room = |map: bool| bar_room(size, quickbar_layout(bar_window(size, 1.0, map), 1.0, 2, 0).bar());
+        assert_eq!(room(true), room(false) + 12.0);
+        assert_eq!(room(false), quickbar_layout(size, 1.0, 2, 0).bar()[3], "without the map, the bar's own height");
     }
 
     #[test]

@@ -2262,6 +2262,27 @@ local function grid_items(e, list, missing)
   end
 end
 
+-- The map tags of a setup (see play_setup), after those of an earlier setup are gone. A tag needs a charted chunk.
+local function set_map_tags(player, cx, cy, list, missing)
+  for _, tag in pairs(storage.map_tags or {}) do
+    if tag.valid then tag.destroy() end
+  end
+  storage.map_tags = {}
+  for _, t in ipairs(list) do
+    local x, y = cx + (tonumber(t.dx) or 0), cy + (tonumber(t.dy) or 0)
+    local spec = { position = { x, y }, text = t.text and tostring(t.text) or nil }
+    if type(t.icon) == "table" then
+      spec.icon = { type = tostring(t.icon[1]), name = tostring(t.icon[2]) }
+    end
+    local ok, tag = pcall(player.force.add_chart_tag, player.surface, spec)
+    if ok and tag then
+      storage.map_tags[#storage.map_tags + 1] = tag
+    else
+      missing[#missing + 1] = "map tag " .. tostring(t.text or "")
+    end
+  end
+end
+
 -- The armour the character wears for a setup, in place of what it wore: `armour` is {"item": NAME, "grid": LIST}, or nil
 -- for none. What can't be put on is added to `missing`.
 local function wear_armour(character, armour, missing)
@@ -2291,6 +2312,10 @@ end
 -- set): the filter mode and "use_filters" (an inserter or loader), the splitter's filter and priorities, and the pump's
 -- fluid filter. Each the entity refuses is added to `missing`.
 local function set_place_settings(e, p, missing)
+  -- A train stop's name.
+  if p.stop_name ~= nil and not pcall(function() e.backer_name = tostring(p.stop_name) end) then
+    missing[#missing + 1] = "stop name " .. tostring(p.stop_name)
+  end
   -- An inserter's or a loader's filter mode, and an inserter's "use_filters" (filters count only while it is on).
   -- The mode is by the entity's type: a loader's type starts with "loader".
   if p.filter_mode ~= nil then
@@ -2581,6 +2606,8 @@ end
 -- "plans": [PLAN, ...] puts blueprints, planners and books into the main inventory after the items (see write_plan).
 -- "armour": {"item": NAME, "grid": [[NAME, X, Y], ...]} puts an armour on the character, with its equipment; the next
 -- setup without one takes it off again. Both switches (personal roboports, exoskeletons) start on.
+-- "map_tags": [{"dx", "dy", "text", "icon": [TYPE, NAME]}, ...] puts tags on the map at X + dx, Y + dy (text and icon
+-- each optional, not both left out). Every setup first takes the tags an earlier one put there off again.
 -- look.py adds X and Y from the case's `at`.
 local function play_setup(msg)
   storage.blasts = nil -- an earlier case's explosives that are still to come
@@ -2611,6 +2638,7 @@ local function play_setup(msg)
   calm_enemies(player.surface, cx, cy)
   if msg.fight then fight_enemies() end
   place_entities(player.surface, cx, cy, msg.place, missing)
+  set_map_tags(player, cx, cy, msg.map_tags or {}, missing)
   -- Every setup crafts at the game's speed unless it says otherwise (craft_speed; a case sets -0.99 to keep crafts
   -- from finishing while it runs). A setup with items first cancels the character's crafting queue, so that the
   -- ingredients come back before the items are counted.

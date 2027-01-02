@@ -102,7 +102,7 @@ mod tests {
         let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
         enc.write_all(&[0; 2048]).unwrap();
         let packed = STANDARD.encode(enc.finish().unwrap());
-        Chart { cx, cy, surface: 1, part: ChartPart::Picture { stamp: 1, visible, packed }, stops: vec![] }
+        Chart { cx, cy, surface: 1, part: ChartPart::Picture { stamp: 1, visible, packed }, stops: None }
     }
 
     /// Charts of a block of chunks, `x1..=x2` by `y1..=y2`, all seen.
@@ -110,7 +110,7 @@ mod tests {
         let mut charts = Charts::new();
         for cy in y1..=y2 {
             for cx in x1..=x2 {
-                charts.take(&picture(cx, cy, true), true);
+                charts.take(&picture(cx, cy, true));
             }
         }
         charts
@@ -168,8 +168,8 @@ mod tests {
     #[test]
     fn unseen_chunks_are_darker() {
         let mut charts = Charts::new();
-        charts.take(&picture(0, 0, true), true);
-        charts.take(&picture(1, 0, false), true);
+        charts.take(&picture(0, 0, true));
+        charts.take(&picture(1, 0, false));
         let centre = DVec2::new(32.0, 16.0);
         let dark = quads(&charts, centre, 8.0, RECT, true);
         let mut brights: Vec<f32> = dark.iter().map(|q| q.bright).collect();

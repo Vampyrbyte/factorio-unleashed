@@ -68,9 +68,9 @@ impl Charts {
     }
 
     /// Takes one answer. For a new picture: the slot to upload it to, and its pixels. A chart of another surface than the
-    /// one held clears the held charts first. `stops` says the answer was asked for with the map view's layers: then its
-    /// stops replace the held ones (a picture or a `same` with the stamp held). Otherwise the held stops stay.
-    pub fn take(&mut self, chart: &Chart, stops: bool) -> Option<(u32, Pixels)> {
+    /// one held clears the held charts first. An answer made with the stops replaces the held
+    /// ones (a picture or a `same` with the stamp held); one made without them leaves them.
+    pub fn take(&mut self, chart: &Chart) -> Option<(u32, Pixels)> {
         if self.surface != Some(chart.surface) {
             self.clear();
             self.surface = Some(chart.surface);
@@ -86,8 +86,8 @@ impl Charts {
             ChartPart::Same { stamp, visible } => {
                 if let Some(entry) = self.entries.get_mut(&key).filter(|e| e.stamp == *stamp) {
                     entry.visible = *visible;
-                    if stops {
-                        entry.stops = chart.stops.clone();
+                    if let Some(stops) = &chart.stops {
+                        entry.stops = stops.clone();
                     }
                 }
                 None
@@ -101,7 +101,7 @@ impl Charts {
                     Some(entry) => (entry.slot, entry.stops.clone()),
                     None => (self.new_slot(key), Vec::new()),
                 };
-                let stops = if stops { chart.stops.clone() } else { held_stops };
+                let stops = chart.stops.clone().unwrap_or(held_stops);
                 self.entries.insert(key, Entry { stamp: *stamp, visible: *visible, slot, stops });
                 Some((slot, pixels))
             }
@@ -343,12 +343,12 @@ mod tests {
             cy,
             surface: 1,
             part: ChartPart::Picture { stamp, visible, packed: packed.to_owned() },
-            stops: vec![],
+            stops: None,
         }
     }
 
     fn chart(cx: i32, cy: i32, part: ChartPart) -> Chart {
-        Chart { cx, cy, surface: 1, part, stops: vec![] }
+        Chart { cx, cy, surface: 1, part, stops: None }
     }
 
     #[test]
@@ -380,10 +380,10 @@ mod tests {
     #[test]
     fn take_gives_a_new_picture_its_slot_and_keeps_the_slot_for_a_changed_one() {
         let mut c = Charts::new();
-        let (slot, _) = c.take(&picture(3, 4, 10, true, &black()), true).expect("a new picture");
+        let (slot, _) = c.take(&picture(3, 4, 10, true, &black())).expect("a new picture");
         assert_eq!(slot, 0);
         assert_eq!(c.get(3, 4), Some(&Entry { stamp: 10, visible: true, slot: 0, stops: Vec::new() }));
-        let (again, _) = c.take(&picture(3, 4, 11, false, &black()), true).expect("a changed picture");
+        let (again, _) = c.take(&picture(3, 4, 11, false, &black())).expect("a changed picture");
         assert_eq!(again, 0, "the chunk keeps its slot");
         assert_eq!(c.get(3, 4), Some(&Entry { stamp: 11, visible: false, slot: 0, stops: Vec::new() }));
     }
@@ -391,10 +391,10 @@ mod tests {
     #[test]
     fn take_same_changes_only_visibility_and_only_with_the_stamp_held() {
         let mut c = Charts::new();
-        c.take(&picture(0, 0, 5, false, &black()), true);
-        assert!(c.take(&chart(0, 0, ChartPart::Same { stamp: 5, visible: true }), true).is_none());
+        c.take(&picture(0, 0, 5, false, &black()));
+        assert!(c.take(&chart(0, 0, ChartPart::Same { stamp: 5, visible: true })).is_none());
         assert_eq!(c.get(0, 0), Some(&Entry { stamp: 5, visible: true, slot: 0, stops: Vec::new() }));
-        c.take(&chart(0, 0, ChartPart::Same { stamp: 6, visible: false }), true);
+        c.take(&chart(0, 0, ChartPart::Same { stamp: 6, visible: false }));
         assert_eq!(
             c.get(0, 0),
             Some(&Entry { stamp: 5, visible: true, slot: 0, stops: Vec::new() }),
@@ -405,26 +405,26 @@ mod tests {
     #[test]
     fn take_uncharted_forgets_the_chunk_and_frees_its_slot() {
         let mut c = Charts::new();
-        c.take(&picture(0, 0, 1, true, &black()), true);
-        assert!(c.take(&chart(0, 0, ChartPart::Uncharted), true).is_none());
+        c.take(&picture(0, 0, 1, true, &black()));
+        assert!(c.take(&chart(0, 0, ChartPart::Uncharted)).is_none());
         assert!(c.get(0, 0).is_none());
-        let (slot, _) = c.take(&picture(7, 7, 1, true, &black()), true).unwrap();
+        let (slot, _) = c.take(&picture(7, 7, 1, true, &black())).unwrap();
         assert_eq!(slot, 0, "the freed slot is the first free one");
     }
 
     #[test]
     fn take_of_another_surface_clears_first() {
         let mut c = Charts::new();
-        c.take(&picture(0, 0, 1, true, &black()), true);
-        let other = Chart { cx: 1, cy: 1, surface: 2, part: ChartPart::Uncharted, stops: vec![] };
-        c.take(&other, true);
+        c.take(&picture(0, 0, 1, true, &black()));
+        let other = Chart { cx: 1, cy: 1, surface: 2, part: ChartPart::Uncharted, stops: None };
+        c.take(&other);
         assert!(c.get(0, 0).is_none(), "the surface 1 charts are gone");
     }
 
     #[test]
     fn take_of_a_picture_that_doesnt_unpack_keeps_the_chunk_out() {
         let mut c = Charts::new();
-        assert!(c.take(&picture(0, 0, 1, true, "rubbish!"), true).is_none());
+        assert!(c.take(&picture(0, 0, 1, true, "rubbish!")).is_none());
         assert!(c.get(0, 0).is_none());
     }
 
@@ -434,19 +434,19 @@ mod tests {
         assert_eq!(c.surface(), None);
         let p = black();
         let stops = |name: &str| vec![(1.5, -2.0, name.to_owned())];
-        c.take(&Chart { stops: stops("A"), ..picture(0, 0, 1, true, &p) }, true);
+        c.take(&Chart { stops: Some(stops("A")), ..picture(0, 0, 1, true, &p) });
         assert_eq!(c.surface(), Some(1));
         assert_eq!(c.get(0, 0).map(|e| e.stops.clone()), Some(stops("A")));
         // The minimap asked without the layers: its picture keeps the held stops.
-        c.take(&picture(0, 0, 2, true, &p), false);
+        c.take(&picture(0, 0, 2, true, &p));
         assert_eq!(c.get(0, 0).map(|e| e.stops.clone()), Some(stops("A")));
         // The map view's same answer (the stamp held) replaces them, and another stamp changes nothing.
-        c.take(&Chart { stops: stops("B"), ..chart(0, 0, ChartPart::Same { stamp: 2, visible: true }) }, true);
+        c.take(&Chart { stops: Some(stops("B")), ..chart(0, 0, ChartPart::Same { stamp: 2, visible: true }) });
         assert_eq!(c.get(0, 0).map(|e| e.stops.clone()), Some(stops("B")));
-        c.take(&Chart { stops: stops("C"), ..chart(0, 0, ChartPart::Same { stamp: 9, visible: true }) }, true);
+        c.take(&Chart { stops: Some(stops("C")), ..chart(0, 0, ChartPart::Same { stamp: 9, visible: true }) });
         assert_eq!(c.get(0, 0).map(|e| e.stops.clone()), Some(stops("B")));
         // Uncharted forgets them with the chunk.
-        c.take(&chart(0, 0, ChartPart::Uncharted), true);
+        c.take(&chart(0, 0, ChartPart::Uncharted));
         assert!(c.get(0, 0).is_none());
     }
 
@@ -465,12 +465,12 @@ mod tests {
         let p = black();
         for cy in 0..64 {
             for cx in 0..64 {
-                c.take(&picture(cx, cy, 1, true, &p), true);
+                c.take(&picture(cx, cy, 1, true, &p));
             }
         }
         // From (100, 0) the farthest held chunk is (0, 63).
         let old = c.get(0, 63).expect("held").slot;
-        let (slot, _) = c.take(&picture(100, 0, 2, true, &p), true).expect("a new picture");
+        let (slot, _) = c.take(&picture(100, 0, 2, true, &p)).expect("a new picture");
         assert_eq!(slot, old, "the slot is reused");
         assert!(c.get(0, 63).is_none(), "the farthest chunk is forgotten");
         assert_eq!(c.get(100, 0).map(|e| e.slot), Some(old));
@@ -480,9 +480,9 @@ mod tests {
     fn request_cuts_the_area_as_the_bridge_does_and_sends_the_stamps_held() {
         let mut c = Charts::new();
         let p = black();
-        c.take(&picture(40, 2, 40, true, &p), true);
-        c.take(&picture(36, 1, 36, true, &p), true);
-        c.take(&picture(90, 0, 9, true, &p), true);
+        c.take(&picture(40, 2, 40, true, &p));
+        c.take(&picture(36, 1, 36, true, &p));
+        c.take(&picture(90, 0, 9, true, &p));
         // x 0..=100 is centred on 50, so 35..=66; y 0..=2 is short enough to stay.
         assert_eq!(
             c.request(0, 0, 100, 2, "", false),

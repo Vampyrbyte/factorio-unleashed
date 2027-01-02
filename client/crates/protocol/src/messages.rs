@@ -941,8 +941,9 @@ pub struct Chart {
     pub cy: i32,
     pub surface: u32,
     pub part: ChartPart,
-    /// The train stops of `ov` (`["s", x, y, name]`), positions in tiles. Empty unless the request asked for `s`.
-    pub stops: Vec<(f64, f64, String)>,
+    /// The train stops of `ov` (`["s", x, y, name]`), positions in tiles. None when the chart was made without them (its
+    /// `lay` has no "s"), which says nothing of the stops there.
+    pub stops: Option<Vec<(f64, f64, String)>>,
 }
 
 /// The surface's map tags (`tags`), the answer to a `map` that asked for them, or a tag change in the game.
@@ -2595,16 +2596,19 @@ fn chart(v: &Value) -> Result<ServerMsg> {
         let stamp = v.get("st").and_then(Value::as_u64).context("chart: no `st`")?;
         ChartPart::Picture { stamp, visible: visible(v), packed }
     };
-    let stops = array(v, "ov")
-        .iter()
-        .filter_map(|row| {
-            let a = row.as_array()?;
-            if a.first()?.as_str()? != "s" {
-                return None;
-            }
-            Some((fixed_tile(a.get(1)?)?, fixed_tile(a.get(2)?)?, a.get(3)?.as_str()?.to_owned()))
-        })
-        .collect();
+    let asked = v.get("lay").and_then(Value::as_str).is_some_and(|lay| lay.contains('s'));
+    let stops = asked.then(|| {
+        array(v, "ov")
+            .iter()
+            .filter_map(|row| {
+                let a = row.as_array()?;
+                if a.first()?.as_str()? != "s" {
+                    return None;
+                }
+                Some((fixed_tile(a.get(1)?)?, fixed_tile(a.get(2)?)?, a.get(3)?.as_str()?.to_owned()))
+            })
+            .collect()
+    });
     Ok(ServerMsg::Chart(Chart {
         cx: int("cx")? as i32,
         cy: int("cy")? as i32,
@@ -3196,14 +3200,19 @@ mod tests {
 
     #[test]
     fn chart_takes_the_stops_of_ov_and_skips_the_other_kinds() {
-        let line = r#"{"t":"chart","cx":0,"cy":0,"si":1,"same":9,"v":1,"ov":[["s",512,-256,"Depot"],["e",0,0,3],["s",1,2,""]]}"#;
+        let line = r#"{"t":"chart","cx":0,"cy":0,"si":1,"same":9,"v":1,"lay":"se","ov":[["s",512,-256,"Depot"],["e",0,0,3],["s",1,2,""]]}"#;
         let ServerMsg::Chart(c) = parse_line(line).unwrap().msg else { panic!("not a chart") };
         assert_eq!(c.part, ChartPart::Same { stamp: 9, visible: true });
-        assert_eq!(c.stops, [(2.0, -1.0, "Depot".to_owned()), (1.0 / 256.0, 2.0 / 256.0, String::new())]);
-        let ServerMsg::Chart(bare) = parse_line(r#"{"t":"chart","cx":0,"cy":0,"si":1,"n":0}"#).unwrap().msg else {
-            panic!("not a chart")
+        let stops = vec![(2.0, -1.0, "Depot".to_owned()), (1.0 / 256.0, 2.0 / 256.0, String::new())];
+        assert_eq!(c.stops, Some(stops));
+        let stops = |line: &str| {
+            let ServerMsg::Chart(c) = parse_line(line).unwrap().msg else { panic!("not a chart") };
+            c.stops
         };
-        assert!(bare.stops.is_empty(), "no ov, no stops");
+        let none_there = r#"{"t":"chart","cx":0,"cy":0,"si":1,"same":9,"v":1,"lay":"s"}"#;
+        assert_eq!(stops(none_there), Some(vec![]), "made with the stops, and there are none");
+        let without = r#"{"t":"chart","cx":0,"cy":0,"si":1,"same":9,"v":1}"#;
+        assert_eq!(stops(without), None, "made without the stops");
     }
 
     #[test]
