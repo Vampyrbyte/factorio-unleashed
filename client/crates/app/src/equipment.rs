@@ -214,7 +214,13 @@ pub fn drag_place(
 
 /// Whether the vehicle's grid holds a movement bonus (an exoskeleton), by the prototypes' types: the info line shows.
 pub fn has_movement(grid: &Grid, looks: &std::collections::HashMap<String, EquipmentLook>) -> bool {
-    grid.list.iter().any(|p| !p.ghost && looks.get(&p.name).is_some_and(|l| l.kind == "movement-bonus-equipment"))
+    has_kind(grid, looks, "movement-bonus-equipment")
+}
+
+/// Whether a grid holds a piece of the prototype type `kind` (by its look in `looks`). A planned piece (a ghost)
+/// doesn't count.
+pub fn has_kind(grid: &Grid, looks: &std::collections::HashMap<String, EquipmentLook>, kind: &str) -> bool {
+    grid.list.iter().any(|p| !p.ghost && looks.get(&p.name).is_some_and(|l| l.kind == kind))
 }
 
 /// Whether a piece of a grid is switched off: a roboport while the personal roboports are off, a movement bonus while
@@ -954,6 +960,16 @@ mod tests {
         let line = off.iter().find(|l| l.label == "movement-speed-bonus:").expect("off, with a piece: a line");
         assert_eq!(line.value.as_deref(), Some("movement-speed-bonus-disabled"));
         assert!(!labels(&g, false).contains(&"movement-speed-bonus:".to_string()), "no piece: no line");
+    }
+
+    #[test]
+    fn a_grid_has_a_piece_of_a_kind_only_when_it_is_placed_not_planned() {
+        let looks = HashMap::from([("roboport".to_string(), look("roboport-equipment", 2, 2, None))]);
+        let mut ghost = piece("roboport", 0, 0, 2, 2);
+        ghost.ghost = true;
+        assert!(has_kind(&grid(6, 8, vec![piece("roboport", 0, 0, 2, 2)]), &looks, "roboport-equipment"));
+        assert!(!has_kind(&grid(6, 8, vec![ghost]), &looks, "roboport-equipment"), "a ghost is not there yet");
+        assert!(!has_kind(&grid(6, 8, vec![piece("roboport", 0, 0, 2, 2)]), &looks, "movement-bonus-equipment"));
     }
 
     #[test]

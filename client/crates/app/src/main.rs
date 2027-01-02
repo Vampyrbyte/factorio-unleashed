@@ -52,6 +52,7 @@ mod quality_bar;
 mod quickbar;
 mod request;
 mod settings;
+mod shortcut_bar;
 mod smoke;
 mod stats;
 mod string_window;
@@ -64,6 +65,7 @@ mod underground_hand;
 mod undo_order;
 mod wires;
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -74,6 +76,7 @@ use glam::DVec2;
 use planner_window::Outcome as PlannerOutcome;
 use unleashed_assets::DeathWords;
 use unleashed_assets::building::PlannerKind;
+use unleashed_assets::shortcuts::Shortcut;
 use unleashed_protocol::MapSide;
 use unleashed_protocol::{
     Amount, BlueprintIcon, BlueprintOk, BookTake, Command, Filter, Grid, ItemId, QualityInfo, Role, Target,
@@ -427,6 +430,14 @@ struct App {
     bar: quickbar::Bar,
     /// The mouse buttons the bar took on a press: their releases are the bar's too, wherever the cursor is.
     bar_held: quickbar::Held<Input>,
+    /// The shortcut bar beside the quickbar, as it was last drawn.
+    shortcut_bar: shortcut_bar::Bar,
+    /// The shortcut bar's buttons in the player's order, made once the interface's data is there (`shortcut_list`).
+    shortcuts: Vec<Shortcut>,
+    /// Whether `shortcuts` has been made.
+    shortcuts_made: bool,
+    /// The running game's folder (the log's), where the player's `player-data.json` is; None when there is none.
+    game_dir: Option<PathBuf>,
     /// The character window (E): whether it is open, and what it was last drawn from.
     inventory: inventory::Window,
     /// The chest window of an open machine screen, shown while the character window is shut: what it was last drawn
@@ -770,6 +781,10 @@ impl App {
             language: "en".to_string(),
             bar: quickbar::Bar::default(),
             bar_held: quickbar::Held::default(),
+            shortcut_bar: shortcut_bar::Bar::default(),
+            shortcuts: Vec::new(),
+            shortcuts_made: false,
+            game_dir: None,
             inventory: inventory::Window::default(),
             chest: chest::Window::default(),
             chooser: chooser::Window::default(),
@@ -892,6 +907,8 @@ impl App {
             log::info!("output {}", describe_monitor(&m));
         }
         let running = if self.opts.offline { None } else { unleashed_assets::running::find(self.opts.bridge_port) };
+        // The running game's folder: its `player-data.json` holds the shortcut bar's order.
+        self.game_dir = running.as_ref().and_then(|r| r.log.parent()).map(Path::to_path_buf);
         let install = if self.opts.offline {
             None
         } else {
@@ -1597,7 +1614,7 @@ impl App {
         let renderer = self.renderer.as_ref()?;
         let window = self.window.as_ref()?;
         let scale = window.scale_factor();
-        let bar = quickbar::Layout::new(renderer.size(), scale, self.opts.quickbar_rows).bar()[3];
+        let bar = quickbar_layout(renderer.size(), scale, self.opts.quickbar_rows, self.shortcuts.len()).bar()[3];
         let items = &self.picker_items[open.source.index()];
         let shape = picker::shape(open.source, items.pages());
         Some(picker::window(slot, renderer.size(), scale, bar, shape, self.picker_extra()))
@@ -2164,7 +2181,8 @@ impl App {
     /// player's mouse would be. The mouse stays there until a `mouse` step. Does nothing before the window exists.
     fn script_quickbar(&mut self, slot: u32) {
         let (Some(renderer), Some(window)) = (self.renderer.as_ref(), self.window.as_ref()) else { return };
-        let layout = quickbar::Layout::new(renderer.size(), window.scale_factor(), self.opts.quickbar_rows);
+        let layout =
+            quickbar_layout(renderer.size(), window.scale_factor(), self.opts.quickbar_rows, self.shortcuts.len());
         let [x, y, w, h] = layout.slot(0, slot - 1);
         self.script_mouse = None;
         self.cursor = DVec2::new(x + w / 2.0, y + h / 2.0);
@@ -2825,6 +2843,12 @@ impl App {
             if self.ui.is_none() {
                 self.ui = game.interface_install().map(|install| ui::Ui::new(install, self.language.clone()));
             }
+            if !self.shortcuts_made
+                && let Some(gui) = game.gui_db()
+            {
+                self.shortcuts = shortcut_list(gui, self.game_dir.as_deref());
+                self.shortcuts_made = true;
+            }
             // Whether the interface's quads changed; the area tool's border joins them below, once the camera is final.
             let mut ui_changed = false;
             if let Some(ui) = self.ui.as_mut() {
@@ -2834,6 +2858,7 @@ impl App {
                     window: renderer.size(),
                     scale: window.scale_factor(),
                     rows: self.opts.quickbar_rows,
+                    side: shortcut_bar::width(self.shortcuts.len(), self.opts.quickbar_rows),
                     items: &game.world.quickbar,
                     pages: &game.world.quickbar_pages,
                     main: &game.world.main_slots,
@@ -2842,10 +2867,36 @@ impl App {
                 };
                 let show = !self.opts.spectate && dead.is_none() && game.playing;
                 let mut changed = self.bar.update(ui, renderer, game.gui_db(), show, &view);
+                let shortcut_layout = shortcut_bar::Layout::new(
+                    quickbar_layout(
+                        renderer.size(),
+                        window.scale_factor(),
+                        self.opts.quickbar_rows,
+                        self.shortcuts.len(),
+                    )
+                    .bar(),
+                    renderer.size(),
+                    window.scale_factor(),
+                    self.opts.quickbar_rows,
+                    self.shortcuts.len(),
+                );
+                let shortcut_view = shortcut_bar::View {
+                    layout: shortcut_layout,
+                    shortcuts: &self.shortcuts,
+                    now: shortcut_bar::now(game),
+                    cursor: self.cursor_inside.then_some((self.cursor.x, self.cursor.y)),
+                };
+                changed |= self.shortcut_bar.update(ui, game.gui_db(), show, &shortcut_view);
                 let queue_layout = craft_queue::Layout::new(
                     renderer.size(),
                     window.scale_factor(),
-                    quickbar::Layout::new(renderer.size(), window.scale_factor(), self.opts.quickbar_rows).bar()[0],
+                    quickbar_layout(
+                        renderer.size(),
+                        window.scale_factor(),
+                        self.opts.quickbar_rows,
+                        self.shortcuts.len(),
+                    )
+                    .bar()[0],
                     game.world.craft_queue.len(),
                 );
                 changed |= self.craft_queue.update(
@@ -2861,8 +2912,13 @@ impl App {
                 let window_view = inventory::View {
                     window: renderer.size(),
                     scale: window.scale_factor(),
-                    bar_height: quickbar::Layout::new(renderer.size(), window.scale_factor(), self.opts.quickbar_rows)
-                        .bar()[3],
+                    bar_height: quickbar_layout(
+                        renderer.size(),
+                        window.scale_factor(),
+                        self.opts.quickbar_rows,
+                        self.shortcuts.len(),
+                    )
+                    .bar()[3],
                     main: &game.world.main_slots,
                     trash: &game.world.trash_slots,
                     filters: &game.world.main_filters,
@@ -2915,8 +2971,13 @@ impl App {
                 let chest_view = screen.filter(|_| !waiting && !equipment_on).map(|s| chest::View {
                     window: renderer.size(),
                     scale: window.scale_factor(),
-                    bar_height: quickbar::Layout::new(renderer.size(), window.scale_factor(), self.opts.quickbar_rows)
-                        .bar()[3],
+                    bar_height: quickbar_layout(
+                        renderer.size(),
+                        window.scale_factor(),
+                        self.opts.quickbar_rows,
+                        self.shortcuts.len(),
+                    )
+                    .bar()[3],
                     main: &game.world.main_slots,
                     filters: &game.world.main_filters,
                     hand: &game.hand,
@@ -2955,10 +3016,11 @@ impl App {
                     (Some(grid), Some(db), Some(words)) => Some(equipment::View {
                         window: renderer.size(),
                         scale: window.scale_factor(),
-                        bar_height: quickbar::Layout::new(
+                        bar_height: quickbar_layout(
                             renderer.size(),
                             window.scale_factor(),
                             self.opts.quickbar_rows,
+                            self.shortcuts.len(),
                         )
                         .bar()[3],
                         main: &game.world.main_slots,
@@ -2987,8 +3049,13 @@ impl App {
                 let chooser_view = chooser_on.then(|| chooser::View {
                     window: renderer.size(),
                     scale: window.scale_factor(),
-                    bar_height: quickbar::Layout::new(renderer.size(), window.scale_factor(), self.opts.quickbar_rows)
-                        .bar()[3],
+                    bar_height: quickbar_layout(
+                        renderer.size(),
+                        window.scale_factor(),
+                        self.opts.quickbar_rows,
+                        self.shortcuts.len(),
+                    )
+                    .bar()[3],
                     pages: &self.chooser_pages,
                     panel: &self.chooser_panel,
                     cursor: self.cursor_inside.then_some((self.cursor.x, self.cursor.y)),
@@ -3000,10 +3067,11 @@ impl App {
                     (Some(open), Some(slot), Some(gui)) => Some(picker::View {
                         size: renderer.size(),
                         scale: window.scale_factor(),
-                        bar_height: quickbar::Layout::new(
+                        bar_height: quickbar_layout(
                             renderer.size(),
                             window.scale_factor(),
                             self.opts.quickbar_rows,
+                            self.shortcuts.len(),
                         )
                         .bar()[3],
                         slot,
@@ -3056,10 +3124,11 @@ impl App {
                     (Some(open), Some((_, slot, taken)), Some(gui)) => Some(picker::View {
                         size: renderer.size(),
                         scale: window.scale_factor(),
-                        bar_height: quickbar::Layout::new(
+                        bar_height: quickbar_layout(
                             renderer.size(),
                             window.scale_factor(),
                             self.opts.quickbar_rows,
+                            self.shortcuts.len(),
                         )
                         .bar()[3],
                         slot: *slot,
@@ -3424,7 +3493,8 @@ impl App {
                     + self.chest.quads().len()
                     + self.equipment_window.quads().len()
                     + self.chooser.quads().len()
-                    + self.bar.quads().len();
+                    + self.bar.quads().len()
+                    + self.shortcut_bar.quads().len();
                 let pointer = self.cursor_inside.then_some((self.cursor.x, self.cursor.y));
                 let signals = self.picker.as_ref().is_some_and(|p| p.source == picker::Source::Signals);
                 let (panel, sprites) = blueprint_panel(
@@ -3445,6 +3515,7 @@ impl App {
                         self.chooser.quads(),
                         // The game's blueprint window covers the quickbar, and so do the dialogs over it.
                         self.bar.quads(),
+                        self.shortcut_bar.quads(),
                         self.blueprint_quads.as_slice(),
                         self.planner_quads.as_slice(),
                         self.book_quads.as_slice(),
@@ -3593,6 +3664,31 @@ fn equipment_lines(game: &Game, grid: &Grid) -> Vec<equipment::Line> {
     let joule = words.ui("", "si-unit-symbol-joule");
     let watt = words.ui("", "si-unit-symbol-watt");
     equipment::info_lines(grid, equipment::has_movement(grid, &gui.equipment), &text, joule, watt)
+}
+
+/// The quickbar's layout in a window of `window` pixels at `scale`, with `rows` rows, beside a shortcut bar of
+/// `shortcuts` buttons (the bar moves left to make room for it, see [`quickbar::Layout::new`]).
+fn quickbar_layout(window: (u32, u32), scale: f64, rows: u32, shortcuts: usize) -> quickbar::Layout {
+    quickbar::Layout::new(window, scale, rows, shortcut_bar::width(shortcuts, rows))
+}
+
+/// The shortcut bar's buttons in the player's order: the interface's list arranged by the `player-data.json` in the
+/// running game's folder, when it can be read. The file's text is read here and dropped: it also holds the account
+/// token, so it is never logged or kept.
+fn shortcut_list(gui: &unleashed_assets::gui::GuiDb, game_dir: Option<&Path>) -> Vec<Shortcut> {
+    let text = match game_dir.map(|dir| std::fs::read_to_string(dir.join("player-data.json"))) {
+        Some(Ok(text)) => Some(text),
+        Some(Err(_)) => {
+            log::warn!("shortcut bar: player-data.json couldn't be read");
+            None
+        }
+        None => None,
+    };
+    let own = text.is_some();
+    let list = unleashed_assets::shortcuts::arranged(gui.shortcuts.clone(), text.as_deref().unwrap_or(""));
+    let order = if own { "in the player's own order" } else { "in the default order" };
+    log::info!("shortcut bar: {} buttons, {order}", list.len());
+    list
 }
 
 /// The interface's button for a mouse button: the left, right and middle ones, and any other as `Other`.
@@ -3750,7 +3846,9 @@ impl App {
         let game = self.game.as_ref()?;
         let renderer = self.renderer.as_ref()?;
         let window = self.window.as_ref()?;
-        let bar = quickbar::Layout::new(renderer.size(), window.scale_factor(), self.opts.quickbar_rows).bar();
+        let bar =
+            quickbar_layout(renderer.size(), window.scale_factor(), self.opts.quickbar_rows, self.shortcuts.len())
+                .bar();
         Some(inventory::Layout::new(
             renderer.size(),
             window.scale_factor(),
@@ -3774,7 +3872,9 @@ impl App {
         let renderer = self.renderer.as_ref()?;
         let window = self.window.as_ref()?;
         let screen = self.chest_screen()?;
-        let bar = quickbar::Layout::new(renderer.size(), window.scale_factor(), self.opts.quickbar_rows).bar();
+        let bar =
+            quickbar_layout(renderer.size(), window.scale_factor(), self.opts.quickbar_rows, self.shortcuts.len())
+                .bar();
         let machine = machine_rows(game, screen, 0.0, &self.setting_widths);
         Some(chest::Geometry::with_logistics(
             renderer.size(),
@@ -4058,7 +4158,7 @@ impl App {
         let quickbar::Hit::Slot { row, col } = self.bar_point()? else { return None };
         let index = quickbar::slot_index(&game.world.quickbar_pages, row, col);
         let item = game.world.quickbar.get(index).and_then(Option::as_ref)?;
-        let bar = quickbar::Layout::new(renderer.size(), scale, self.opts.quickbar_rows);
+        let bar = quickbar_layout(renderer.size(), scale, self.opts.quickbar_rows, self.shortcuts.len());
         Some(tooltip::Target { subject: tooltip::Subject::Item(item.clone()), anchor: bar.slot(row, col), shift: 0.0 })
     }
 
@@ -4363,7 +4463,7 @@ impl App {
         let window = self.window.as_ref()?;
         let renderer = self.renderer.as_ref()?;
         let scale = window.scale_factor();
-        let bar = quickbar::Layout::new(renderer.size(), scale, self.opts.quickbar_rows).bar()[3];
+        let bar = quickbar_layout(renderer.size(), scale, self.opts.quickbar_rows, self.shortcuts.len()).bar()[3];
         let shape = picker::shape(picker::Source::Items, self.picker_items[0].pages());
         Some(request::Geometry::new(slot, renderer.size(), scale, bar, shape, open.bar.is_some()))
     }
@@ -6473,7 +6573,7 @@ impl App {
         let renderer = self.renderer.as_ref()?;
         let window = self.window.as_ref()?;
         let scale = window.scale_factor();
-        let bar = quickbar::Layout::new(renderer.size(), scale, self.opts.quickbar_rows).bar();
+        let bar = quickbar_layout(renderer.size(), scale, self.opts.quickbar_rows, self.shortcuts.len()).bar();
         let shape = crafting::Shape::full(self.chooser_pages.pages().len());
         Some((chooser::window(renderer.size(), scale, bar[3], shape), scale))
     }
@@ -6646,7 +6746,7 @@ impl App {
         let renderer = self.renderer.as_ref()?;
         let window = self.window.as_ref()?;
         let scale = window.scale_factor();
-        let bar = quickbar::Layout::new(renderer.size(), scale, self.opts.quickbar_rows).bar();
+        let bar = quickbar_layout(renderer.size(), scale, self.opts.quickbar_rows, self.shortcuts.len()).bar();
         let lines = equipment_lines(game, grid);
         Some(equipment::Geometry::new(
             renderer.size(),
@@ -7348,7 +7448,8 @@ impl App {
         if !shown {
             return None;
         }
-        let layout = quickbar::Layout::new(renderer.size(), window.scale_factor(), self.opts.quickbar_rows);
+        let layout =
+            quickbar_layout(renderer.size(), window.scale_factor(), self.opts.quickbar_rows, self.shortcuts.len());
         layout.hit((self.cursor.x, self.cursor.y))
     }
 
@@ -7368,7 +7469,9 @@ impl App {
         let game = self.game.as_ref()?;
         let renderer = self.renderer.as_ref()?;
         let window = self.window.as_ref()?;
-        let bar = quickbar::Layout::new(renderer.size(), window.scale_factor(), self.opts.quickbar_rows).bar();
+        let bar =
+            quickbar_layout(renderer.size(), window.scale_factor(), self.opts.quickbar_rows, self.shortcuts.len())
+                .bar();
         Some(craft_queue::Layout::new(renderer.size(), window.scale_factor(), bar[0], game.world.craft_queue.len()))
     }
 

@@ -17,6 +17,7 @@ struct Out {
     @location(0) uv: vec2<f32>,
     @location(1) @interpolate(flat) layer: u32,
     @location(2) tint: vec4<f32>,
+    @location(3) @interpolate(flat) invert: f32,
 }
 
 // Six vertices make the rectangle `at` .. `at + size`, as two triangles.
@@ -29,6 +30,7 @@ fn vs_main(
     @location(3) uv_max: vec2<f32>,
     @location(4) layer: u32,
     @location(5) tint: vec4<f32>,
+    @location(6) invert: f32,
 ) -> Out {
     let corner = vec2<f32>(f32(v == 1u || v == 4u || v == 5u), f32(v == 2u || v == 3u || v == 5u));
     let px = at + size * corner;
@@ -37,10 +39,16 @@ fn vs_main(
     out.uv = mix(uv_min, uv_max, corner);
     out.layer = layer;
     out.tint = tint;
+    out.invert = invert;
     return out;
 }
 
 @fragment
 fn fs_main(in: Out) -> @location(0) vec4<f32> {
-    return textureSample(atlas, atlas_sampler, in.uv, in.layer) * in.tint;
+    var colour = textureSample(atlas, atlas_sampler, in.uv, in.layer);
+    // An inverted picture turns its colours round, its alpha kept, before the tint.
+    if in.invert > 0.5 {
+        colour = vec4<f32>(1.0 - colour.rgb, colour.a);
+    }
+    return colour * in.tint;
 }

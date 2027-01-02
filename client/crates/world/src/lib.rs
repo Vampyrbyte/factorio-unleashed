@@ -397,6 +397,8 @@ pub struct World {
     /// The grid of the vehicle the character has open or sits in (`eq` with kind "veh"); None without a grid. The
     /// character's own armour grid is not kept here.
     pub vehicle_grid: Option<Grid>,
+    /// The character's armour grid (`eq` with kind "char"); None without one. The bar's switches read it.
+    pub character_grid: Option<Grid>,
     /// Ticks between mover updates (`mv`'s `p`), from the latest complete round. 2 until one comes.
     pub mover_period: u32,
     /// The tick of the latest complete `mv` round (the tick its last part was sent at).
@@ -500,6 +502,7 @@ impl Default for World {
             player_state: PlayerState::default(),
             char_info: None,
             vehicle_grid: None,
+            character_grid: None,
             mover_period: 2,
             movers_tick: 0,
             ground_items: Vec::new(),
@@ -663,6 +666,8 @@ impl World {
             ServerMsg::Equipment(g) => {
                 if g.vehicle {
                     self.vehicle_grid = (g.w > 0).then(|| g.clone());
+                } else {
+                    self.character_grid = (g.w > 0).then(|| g.clone());
                 }
             }
             ServerMsg::Movers { part, parts, period, movers } => {
@@ -2055,6 +2060,10 @@ mod tests {
         assert_eq!(w.vehicle_grid.as_ref().map(|g| (g.unit, g.w, g.h)), Some((7, 6, 8)));
         apply_line(&mut w, r#"{"t":"eq","kind":"veh","u":0,"w":0,"h":0,"l":{}}"#);
         assert_eq!(w.vehicle_grid, None, "a vehicle with no grid, or none open, has none");
+        apply_line(&mut w, r#"{"t":"eq","kind":"char","u":3,"w":10,"h":10,"l":{}}"#);
+        assert_eq!(w.character_grid.as_ref().map(|g| (g.unit, g.w, g.h)), Some((3, 10, 10)));
+        apply_line(&mut w, r#"{"t":"eq","kind":"char","u":3,"w":0,"h":0,"l":{}}"#);
+        assert_eq!(w.character_grid, None, "a character with no armour grid has none");
     }
 
     #[test]

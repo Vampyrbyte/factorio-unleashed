@@ -456,6 +456,23 @@ impl Ui {
         }
     }
 
+    /// A shortcut's picture: its `layers` over the `size` pixel square in the middle of `at` (window pixels: x, y,
+    /// width, height). `off`: the picture is inverted and drawn at a quarter of its opacity, as a button that can't
+    /// be used shows it.
+    pub fn shortcut_icon(&mut self, out: &mut Vec<UiQuad>, layers: &[Layer], at: [f64; 4], size: f64, off: bool) {
+        let origin = [at[0] + (at[2] - size) / 2.0, at[1] + (at[3] - size) / 2.0];
+        let (alpha, invert) = if off { (0.25, true) } else { (1.0, false) };
+        for layer in layers {
+            let Some(region) = self.region(&layer.rect) else { continue };
+            let ([dx, dy], [w, h]) = layer.icon_box(size);
+            let mut tint = layer.tint;
+            tint[3] *= alpha;
+            let mut drawn = quad([origin[0] + dx, origin[1] + dy, w, h], region, tint);
+            drawn.invert = invert;
+            out.push(drawn);
+        }
+    }
+
     /// An entity's picture: its `layers` (shadows left out), each drawn at its own size, `rect` pixels times its scale
     /// and `s` (as high as its `height` says, when it has one), its middle at `middle` (window pixels) moved by its shift in 32 pixel steps. Used for a machine's
     /// picture in a window, at interface scale `s`.
@@ -702,7 +719,7 @@ fn outer(at: [f64; 4], shift: [f32; 4], scale: f64) -> [f64; 4] {
 fn quad(rect: [f64; 4], region: UiRegion, tint: [f32; 4]) -> UiQuad {
     let (x0, y0) = (rect[0].round(), rect[1].round());
     let (x1, y1) = ((rect[0] + rect[2]).round(), (rect[1] + rect[3]).round());
-    UiQuad { at: [x0 as f32, y0 as f32], size: [(x1 - x0) as f32, (y1 - y0) as f32], region, tint }
+    UiQuad { at: [x0 as f32, y0 as f32], size: [(x1 - x0) as f32, (y1 - y0) as f32], region, tint, invert: false }
 }
 
 /// The three parts of an axis: the start, the middle, the end, each as (sheet start, sheet length) in pixels.

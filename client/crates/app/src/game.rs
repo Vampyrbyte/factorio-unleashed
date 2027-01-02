@@ -1594,6 +1594,16 @@ impl Game {
         self.graphics.as_ref()?.db.as_ref()?.capsules.get(item.name()).copied()
     }
 
+    /// Whether there is an action to undo (the undo button is usable).
+    pub fn can_undo(&self) -> bool {
+        self.undo_order.can_undo()
+    }
+
+    /// Whether there is an undone action to redo (the redo button is usable).
+    pub fn can_redo(&self) -> bool {
+        self.undo_order.can_redo()
+    }
+
     /// Undoes the newest action the bridge remembers (Ctrl + Z). Logs when there is none.
     pub fn undo(&mut self) {
         match self.undo_order.undo() {

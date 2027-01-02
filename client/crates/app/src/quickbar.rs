@@ -57,12 +57,18 @@ pub enum Hit {
 }
 
 impl Layout {
-    /// The bar for a window of `window` pixels at window scale `scale`, with `rows` rows (clamped to 1 to 4).
-    pub fn new(window: (u32, u32), scale: f64, rows: u32) -> Self {
+    /// The bar for a window of `window` pixels at window scale `scale`, with `rows` rows (clamped to 1 to 4). `side`
+    /// is the shortcut bar's width at scale 1 beside it (0 for none): the bar is centred when it and the shortcut bar
+    /// fit in the window together, and moved left just enough to let the shortcut bar in otherwise.
+    pub fn new(window: (u32, u32), scale: f64, rows: u32, side: f64) -> Self {
         let rows = rows.clamp(MIN_ROWS, MAX_ROWS);
         let w = WIDTH * scale;
         let h = (FRAME + ROW * f64::from(rows)) * scale;
-        Self { scale, rows, x0: ((f64::from(window.0) - w) / 2.0).floor(), y0: f64::from(window.1) - h, w, h }
+        let window_w = f64::from(window.0);
+        let centred = ((window_w - w) / 2.0).floor();
+        let both = (WIDTH + side) * scale;
+        let x0 = if side > 0.0 && both <= window_w { centred.min((window_w - both).floor()) } else { centred };
+        Self { scale, rows, x0, y0: f64::from(window.1) - h, w, h }
     }
 
     /// The rows the bar has.
@@ -285,6 +291,8 @@ pub struct View<'a> {
     pub scale: f64,
     /// The bar's rows (`--quickbar-rows`).
     pub rows: u32,
+    /// The shortcut bar's width at scale 1 beside it (0 for none; see [`Layout::new`]).
+    pub side: f64,
     /// The quickbar's 100 slots (None for empty), and each row's page.
     pub items: &'a [Option<ItemId>],
     pub pages: &'a [u32],
@@ -302,6 +310,7 @@ struct Key {
     window: (u32, u32),
     scale: f64,
     rows: u32,
+    side: f64,
     hit: Option<Hit>,
     hand: Option<ItemId>,
     items: Vec<Option<ItemId>>,
@@ -337,13 +346,14 @@ impl Bar {
             self.quads.clear();
             return true;
         };
-        let layout = Layout::new(view.window, view.scale, view.rows);
+        let layout = Layout::new(view.window, view.scale, view.rows, view.side);
         let hit = view.cursor.and_then(|p| layout.hit(p));
         let counts = view.items.iter().map(|item| item.as_ref().map_or(0, |item| count(view.main, item))).collect();
         let key = Key {
             window: view.window,
             scale: view.scale,
             rows: layout.rows(),
+            side: view.side,
             hit,
             hand: view.hand.cloned(),
             items: view.items.to_vec(),
@@ -499,7 +509,7 @@ mod tests {
 
     /// A 1856 by 1016 window at scale 1, the size the game's measurements were taken at.
     fn layout(rows: u32) -> Layout {
-        Layout::new((1856, 1016), 1.0, rows)
+        Layout::new((1856, 1016), 1.0, rows, 0.0)
     }
 
     #[test]
@@ -507,12 +517,12 @@ mod tests {
         let l = layout(2);
         assert_eq!(l.bar(), [694.0, 1016.0 - 96.0, 468.0, 96.0]);
         // An odd window width rounds the bar's left edge down, not up.
-        assert_eq!(Layout::new((1001, 500), 1.0, 2).bar()[0], 266.0);
+        assert_eq!(Layout::new((1001, 500), 1.0, 2, 0.0).bar()[0], 266.0);
     }
 
     #[test]
     fn scale_scales_the_bar_and_its_rows() {
-        let l = Layout::new((1856, 1016), 2.0, 2);
+        let l = Layout::new((1856, 1016), 2.0, 2, 0.0);
         assert_eq!(l.bar(), [(1856.0 - 936.0) / 2.0, 1016.0 - 192.0, 936.0, 192.0].map(f64::floor));
         assert_eq!(l.page(0), [l.bar()[0] + 16.0, l.bar()[1] + 16.0, 80.0, 80.0]);
     }
@@ -522,6 +532,18 @@ mod tests {
         assert_eq!(layout(0).rows(), 1);
         assert_eq!(layout(9).rows(), 4);
         assert_eq!(layout(4).bar()[3], 16.0 + 160.0);
+    }
+
+    #[test]
+    fn the_bar_moves_left_just_enough_for_the_shortcut_bar_beside_it() {
+        // 19 shortcut buttons in 2 rows: a bar 424 wide. Both take 892 of a 1280 window: the bar moves from 406 to 388.
+        assert_eq!(Layout::new((1280, 1016), 1.0, 2, 424.0).bar()[0], 388.0);
+        // A wide window keeps the bar centred, as both fit without moving it.
+        assert_eq!(Layout::new((1856, 1016), 1.0, 2, 424.0).bar()[0], 694.0);
+        // Both don't fit in 800: the bar is centred as before, and the shortcut bar is left out.
+        assert_eq!(Layout::new((800, 1016), 1.0, 2, 424.0).bar()[0], 166.0);
+        // No shortcut bar: the bar is centred as before.
+        assert_eq!(Layout::new((1280, 1016), 1.0, 2, 0.0).bar()[0], 406.0);
     }
 
     #[test]

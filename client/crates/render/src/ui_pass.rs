@@ -28,6 +28,8 @@ pub struct UiQuad {
     pub size: [f32; 2],
     pub region: UiRegion,
     pub tint: [f32; 4],
+    /// Turns the picture's colours round (`1 - rgb`, alpha kept) before the tint: a shortcut that can't be used.
+    pub invert: bool,
 }
 
 /// One quad as the vertex buffer holds it (one instance per quad).
@@ -40,6 +42,7 @@ struct UiInstance {
     uv_max: [f32; 2],
     layer: u32,
     tint: [f32; 4],
+    invert: f32,
 }
 
 /// The window's size, for the shader's pixels to clip space (padded to 16 bytes).
@@ -50,13 +53,14 @@ struct Screen {
     _pad: [f32; 2],
 }
 
-const ATTRIBUTES: [wgpu::VertexAttribute; 6] = wgpu::vertex_attr_array![
+const ATTRIBUTES: [wgpu::VertexAttribute; 7] = wgpu::vertex_attr_array![
     0 => Float32x2,
     1 => Float32x2,
     2 => Float32x2,
     3 => Float32x2,
     4 => Uint32,
     5 => Float32x4,
+    6 => Float32,
 ];
 
 pub(crate) struct UiPass {
@@ -307,6 +311,7 @@ impl UiPass {
                 uv_max: q.region.uv_max,
                 layer: q.region.layer,
                 tint: q.tint,
+                invert: if q.invert { 1.0 } else { 0.0 },
             })
             .collect();
         let bytes: &[u8] = bytemuck::cast_slice(&instances);
@@ -418,7 +423,7 @@ mod tests {
 
     /// A quad of the 16 x 16 picture at (8, 8).
     fn quad_at(region: UiRegion, x: f32, y: f32) -> UiQuad {
-        UiQuad { at: [x, y], size: [16.0, 16.0], region, tint: [1.0; 4] }
+        UiQuad { at: [x, y], size: [16.0, 16.0], region, tint: [1.0; 4], invert: false }
     }
 
     /// Checks a quad of a half-red, half-clear picture at (8, 8) over a white 64 x 64 capture: the red half is
@@ -444,6 +449,29 @@ mod tests {
     fn a_quad_is_drawn_exactly_where_it_is() {
         let mut renderer = Renderer::new_offscreen((64, 64)).expect("a Vulkan adapter");
         check_quad(&mut renderer);
+    }
+
+    #[test]
+    #[ignore = "needs a GPU"]
+    fn an_inverted_quad_turns_its_colours_round_and_keeps_its_alpha() {
+        let mut renderer = Renderer::new_offscreen((64, 64)).expect("a Vulkan adapter");
+        let (view, sprite) = white(&mut renderer);
+        let sprites = std::slice::from_ref(&sprite);
+        let base = renderer.capture(&view, sprites, &[]).expect("an undrawn capture");
+        let region = halves(&mut renderer, [200, 10, 30, 255], [0, 0, 0, 0]);
+        let mut quad = quad_at(region, 8.0, 8.0);
+        quad.invert = true;
+        renderer.set_ui(&[quad]);
+        let over = renderer.capture(&view, sprites, &[]).expect("a capture with the quad");
+        // The red half is 1 - rgb: about (55, 245, 225); the clear half is the capture's own colour.
+        let i = (10 * 64 + 10) * 4;
+        for c in 0..3 {
+            let want = [55i32, 245, 225][c];
+            assert!((i32::from(over[i + c]) - want).abs() <= 1, "channel {c} of the inverted red: {}", over[i + c]);
+        }
+        let clear = (10 * 64 + 20) * 4;
+        assert_eq!(over[clear..clear + 4], base[clear..clear + 4], "the clear half is not drawn");
+        renderer.set_ui(&[]);
     }
 
     #[test]
@@ -474,7 +502,7 @@ mod tests {
         let (view, sprite) = white(&mut renderer);
         let sprites = std::slice::from_ref(&sprite);
         let base = renderer.capture(&view, sprites, &[]).expect("an undrawn capture");
-        renderer.set_ui(&[UiQuad { at: [8.0, 8.0], size: [8.0, 8.0], region, tint: [1.0; 4] }]);
+        renderer.set_ui(&[UiQuad { at: [8.0, 8.0], size: [8.0, 8.0], region, tint: [1.0; 4], invert: false }]);
         let over = renderer.capture(&view, sprites, &[]).expect("a capture with the quad");
         for (i, px) in over.as_chunks::<4>().0.iter().enumerate() {
             let (x, y) = (i % 64, i / 64);
