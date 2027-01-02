@@ -2978,7 +2978,11 @@ mod tests {
             // Copy takes a copy of the book itself, but a shelf has no book to copy.
             let copy = if open.root() { Outcome::Nothing } else { Outcome::Take(open.path.clone(), BookTake::Hand) };
             assert_eq!(open.press(Some(Hit::Copy), MouseButton::Left, none(), HandItem::Empty), copy);
-            assert_eq!(open.press(Some(Hit::Copy), MouseButton::Left, none(), HandItem::Other), copy, "a full hand too");
+            assert_eq!(
+                open.press(Some(Hit::Copy), MouseButton::Left, none(), HandItem::Other),
+                copy,
+                "a full hand too"
+            );
             assert_eq!(open.press(Some(Hit::Delete), MouseButton::Left, none(), HandItem::Empty), Outcome::Nothing);
             assert!(!open.asking, "the delete question is not asked");
             assert_eq!(open.press(Some(Hit::Upgrade), MouseButton::Left, none(), HandItem::Empty), Outcome::Nothing);
