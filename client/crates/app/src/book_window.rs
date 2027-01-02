@@ -255,6 +255,8 @@ pub enum Outcome {
     Back,
     /// A shelf's tab was chosen: the library shows that shelf (`MY_SHELF` or `GAME_SHELF`).
     Shelf(i32),
+    /// The library copy in the hand is let go of, at the place it came from: as Q does (the caller puts it away).
+    LetGo,
 }
 
 /// The book window's state. `info` is the last answer (`bkw`) for `slot`, and `path` the book's path (see the module's
@@ -906,7 +908,7 @@ impl Open {
             return self.press_question(hit, button);
         }
         if self.in_library() {
-            return self.press_library(hit, button);
+            return self.press_library(hit, button, mods, hand);
         }
         let left = button == MouseButton::Left;
         match hit {
@@ -935,10 +937,18 @@ impl Open {
         }
     }
 
-    /// A press in a window of the library (a shelf or a book of it). The close button, a main slot of the character, the
-    /// view buttons, Export and a shelf's other tab work, and a right press on a place opens it (the caller opens a book
-    /// only). Nothing else does yet: a press on a place or on Copy takes nothing, and nothing is put into the library.
-    fn press_library(&mut self, hit: Option<Hit>, button: MouseButton) -> Outcome {
+    /// A press in a window of the library (a shelf or a book of it). The close button, a main slot of the character,
+    /// the view buttons, Export and a shelf's other tab work. A left press on a place with the hand empty takes a copy
+    /// of the page into the hand (Shift or Ctrl: into the inventory), and a right press opens it; Copy takes a copy of
+    /// the book itself. With a copy in the hand, a left press on its place lets it go (`LetGo`). Every other press
+    /// gives nothing: nothing is put into the library, and no notice is shown.
+    fn press_library(
+        &mut self,
+        hit: Option<Hit>,
+        button: MouseButton,
+        mods: ModifiersState,
+        hand: HandItem,
+    ) -> Outcome {
         let left = button == MouseButton::Left;
         match hit {
             Some(Hit::Close) if left => Outcome::Close,
@@ -950,12 +960,31 @@ impl Open {
                 Outcome::View(view)
             }
             Some(Hit::Shelf(slot)) if left && slot != self.slot => Outcome::Shelf(slot),
-            Some(Hit::Place(n)) if !left => match self.page(n) {
-                Some(page) => Outcome::OpenPage(self.page_path(n), page.item.clone()),
-                None => Outcome::Nothing,
-            },
+            Some(Hit::Copy) if left && hand == HandItem::Empty && !self.root() => {
+                self.hand_from = None;
+                Outcome::Take(self.path.clone(), BookTake::Hand)
+            }
+            Some(Hit::Place(n)) => self.press_library_place(n, left, mods, hand),
             _ => Outcome::Nothing,
         }
+    }
+
+    /// A press on a place of the library: see [`Open::press_library`].
+    fn press_library_place(&mut self, n: u32, left: bool, mods: ModifiersState, hand: HandItem) -> Outcome {
+        if hand != HandItem::Empty {
+            return if left && self.hand_from == Some(n) { Outcome::LetGo } else { Outcome::Nothing };
+        }
+        let Some(page) = self.page(n) else { return Outcome::Nothing };
+        let (path, item) = (self.page_path(n), page.item.clone());
+        if !left {
+            return Outcome::OpenPage(path, item);
+        }
+        // A library takes no "every page of its kind": Ctrl takes the copy into the inventory, as Shift does.
+        if mods.shift_key() || mods.control_key() {
+            return Outcome::Take(path, BookTake::One);
+        }
+        self.hand_from = Some(n);
+        Outcome::Take(path, BookTake::Hand)
     }
 
     /// A press on a place. With a planner, blueprint or book in the hand a left press puts it there (with any keys). With
@@ -2910,16 +2939,43 @@ mod tests {
     }
 
     #[test]
-    fn a_library_window_takes_no_put_delete_label_or_page_from_a_click() {
+    fn a_library_window_puts_nothing_into_the_library_and_takes_only_with_an_empty_hand() {
         let mut book = library_book(vec![1], vec![String::new()]);
         let mut shelf = shelf(MY_SHELF, 2, View::List, 80);
         for open in [&mut book, &mut shelf] {
-            for hand in [HandItem::Empty, HandItem::Planner(-1), HandItem::Planner(3), HandItem::Other] {
+            // With something else in the hand a press on a place gives nothing, and no copy is let go of.
+            for hand in [HandItem::Planner(3), HandItem::Other, HandItem::Planner(-1)] {
                 assert_eq!(open.press(Some(Hit::Place(1)), MouseButton::Left, none(), hand), Outcome::Nothing);
                 assert_eq!(open.press(Some(Hit::Place(1)), MouseButton::Left, shift(), hand), Outcome::Nothing);
                 assert_eq!(open.press(Some(Hit::Place(1)), MouseButton::Left, ctrl(), hand), Outcome::Nothing);
             }
-            assert_eq!(open.press(Some(Hit::Copy), MouseButton::Left, none(), HandItem::Empty), Outcome::Nothing);
+            // With the hand empty a left press takes a copy (Shift and Ctrl into the inventory), and never a put.
+            let path = open.page_path(1);
+            let take = |how| Outcome::Take(path.clone(), how);
+            assert_eq!(
+                open.press(Some(Hit::Place(1)), MouseButton::Left, shift(), HandItem::Empty),
+                take(BookTake::One)
+            );
+            assert_eq!(
+                open.press(Some(Hit::Place(1)), MouseButton::Left, ctrl(), HandItem::Empty),
+                take(BookTake::One)
+            );
+            assert_eq!(
+                open.press(Some(Hit::Place(1)), MouseButton::Left, none(), HandItem::Empty),
+                take(BookTake::Hand)
+            );
+            assert_eq!(open.hand_from, Some(1), "the copy's place shows the hand");
+            assert_eq!(
+                open.press(Some(Hit::Place(1)), MouseButton::Left, none(), HandItem::Planner(-1)),
+                Outcome::LetGo
+            );
+            assert_eq!(
+                open.press(Some(Hit::Place(2)), MouseButton::Left, none(), HandItem::Planner(-1)),
+                Outcome::Nothing
+            );
+            // Copy takes a copy of the book itself, but a shelf has no book to copy.
+            let copy = if open.root() { Outcome::Nothing } else { Outcome::Take(open.path.clone(), BookTake::Hand) };
+            assert_eq!(open.press(Some(Hit::Copy), MouseButton::Left, none(), HandItem::Empty), copy);
             assert_eq!(open.press(Some(Hit::Delete), MouseButton::Left, none(), HandItem::Empty), Outcome::Nothing);
             assert!(!open.asking, "the delete question is not asked");
             assert_eq!(open.press(Some(Hit::Upgrade), MouseButton::Left, none(), HandItem::Empty), Outcome::Nothing);
@@ -3006,6 +3062,7 @@ mod tests {
     fn a_library_window_gives_no_command_of_its_own_and_has_its_tabs_in_the_shelf_only() {
         assert_eq!(command(&Outcome::Shelf(GAME_SHELF), 5, MY_SHELF, &[]), None);
         assert_eq!(command(&Outcome::Back, 5, MY_SHELF, &[1]), None);
+        assert_eq!(command(&Outcome::LetGo, 5, MY_SHELF, &[1]), None, "the caller puts the copy away as Q does");
     }
 
     /// Whether two rectangles are the same, to a millionth of a pixel.

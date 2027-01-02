@@ -83,6 +83,9 @@ pub struct AreaHand {
     pub slot: i32,
     /// Whether the blueprint in the library stack is kept (set up in its window, to go to the inventory).
     pub keep: bool,
+    /// Whether the library stack is a copy of a library record (taken from a shelf): it is not kept, so letting go
+    /// of it clears it, and it goes into a main slot as a copy does (see `put_into`).
+    pub record: bool,
     /// The turn of the clipboard's copy, and of the blueprint's copy: each keeps its own.
     pub clip_turn: Turn,
     pub print_turn: Turn,
@@ -753,6 +756,7 @@ impl AreaHand {
                 self.held = Some(Held::Tool(Tool::Blueprint));
                 self.slot = -1;
                 self.keep = false;
+                self.record = false;
                 self.window = true;
                 Command::BlueprintNew { area: rect, keep: false }
             }
@@ -762,6 +766,7 @@ impl AreaHand {
             Tool::Blueprint => {
                 self.slot = -1;
                 self.keep = drag.kind == DragKind::Plain;
+                self.record = false;
                 self.window = drag.kind == DragKind::Plain;
                 Command::BlueprintNew { area: rect, keep: self.keep }
             }
@@ -788,16 +793,17 @@ impl AreaHand {
         self.drag = None;
     }
 
-    /// Puts the hand's area item away: nothing held, no drag, and the slot, keep and copy of a blueprint forgotten. The
-    /// clipboard's copy stays for a paste. Returns `BlueprintPut` when the blueprint was in the library stack, which the
-    /// hand lets go of.
+    /// Puts the hand's area item away: nothing held, no drag, and the slot, keep, record and copy of a blueprint
+    /// forgotten. The clipboard's copy stays for a paste. Returns `BlueprintPut` when the blueprint was in the library
+    /// stack, which the hand lets go of.
     pub fn put_away(&mut self) -> Option<Command> {
-        let command = (self.slot == -1).then_some(Command::BlueprintPut { to: None });
+        let command = (self.slot == -1).then_some(Command::BlueprintPut { to: None, record: false });
         self.held = None;
         self.drag = None;
         self.pasting = None;
         self.slot = 0;
         self.keep = false;
+        self.record = false;
         self.window = false;
         self.into = None;
         self.book = false;
@@ -839,6 +845,16 @@ impl AreaHand {
         command
     }
 
+    /// Holds the library stack for a copy of a library record: as `begin_copy`, but the copy is not kept (`record`, and
+    /// letting go of it clears it). What the hand held goes away, and its command is returned.
+    pub fn begin_record(&mut self) -> Option<Command> {
+        let command = self.put_away();
+        self.held = Some(Held::Tool(Tool::Blueprint));
+        self.slot = -1;
+        self.record = true;
+        command
+    }
+
     /// Holds the copy of a planner as `begin_copy` holds a blueprint's: `tool` is the planner's own tool (deconstruction
     /// or upgrade), so that the hand shows its picture. The copy comes in with the planner's answer.
     pub fn begin_planner_copy(&mut self, tool: Tool) -> Option<Command> {
@@ -847,6 +863,33 @@ impl AreaHand {
         self.slot = -1;
         self.keep = true;
         command
+    }
+
+    /// Whether the hand holds the library stack (a kept blueprint or a copy of a record), which a main slot takes.
+    pub fn holds_library(&self) -> bool {
+        self.held.is_some() && self.slot == -1 && (self.keep || self.record)
+    }
+
+    /// The library stack goes into main slot `to` (`BlueprintPut` with `to`, with `record` for a copy). When the slot
+    /// was empty (`empty`) the hand forgets it; else the slot's blueprint, planner or book changes places with it, and
+    /// what the hand holds then is the player's own, so it is kept and not a record. Returns the command.
+    pub fn put_into(&mut self, to: u32, empty: bool) -> Command {
+        let record = self.record;
+        if empty {
+            self.forget();
+        } else {
+            self.keep = true;
+            self.record = false;
+        }
+        Command::BlueprintPut { to: Some(to), record }
+    }
+
+    /// A refused copy of the library stack (the answer `bp_ok` with a shelf as its slot): the blueprint of before is
+    /// still in the stack, and it is the player's own, so it is kept and not a record. What the hand holds is the clip
+    /// that comes with the answer, in either order.
+    pub fn library_kept(&mut self) {
+        self.keep = true;
+        self.record = false;
     }
 
     /// The command that moves the book in the hand's active page on by `step` (1 or -1), for the cycle keys. None
@@ -1725,7 +1768,7 @@ mod tests {
         hand.take(Tool::Blueprint);
         hand.press([0.0, 0.0], BuildMode::Normal);
         hand.release([2.0, 2.0]);
-        assert_eq!(hand.begin_into(4), Some(Command::BlueprintPut { to: None }));
+        assert_eq!(hand.begin_into(4), Some(Command::BlueprintPut { to: None, record: false }));
         assert_eq!((hand.slot, hand.into), (0, Some(4)));
     }
 
@@ -2423,7 +2466,7 @@ mod tests {
         hand.press([0.0, 0.0], BuildMode::Normal);
         hand.release([1.0, 1.0]);
         hand.answer(slotted(-1, vec![ent(1, 0, 0, 0)]));
-        assert_eq!(hand.put_away(), Some(Command::BlueprintPut { to: None }));
+        assert_eq!(hand.put_away(), Some(Command::BlueprintPut { to: None, record: false }));
         assert_eq!((hand.slot, hand.keep, hand.print.clone(), hand.held), (0, false, None, None));
 
         let mut from_slot = AreaHand::default();
@@ -2441,7 +2484,7 @@ mod tests {
         hand.release([1.0, 1.0]);
         assert_eq!(
             hand.take(Tool::Copy),
-            Some(Command::BlueprintPut { to: None }),
+            Some(Command::BlueprintPut { to: None, record: false }),
             "the library stack goes back first"
         );
         assert_eq!(hand.held, Some(Held::Tool(Tool::Copy)));
@@ -2457,7 +2500,7 @@ mod tests {
         assert_eq!(hand.take_clip(), (false, None), "no copy: nothing taken, nothing put away");
         assert_eq!(hand.slot, -1, "the library stack stays in the hand");
         hand.answer(clip(vec![ent(1, 0, 0, 0)], [1, 1]));
-        assert_eq!(hand.take_clip(), (true, Some(Command::BlueprintPut { to: None })));
+        assert_eq!(hand.take_clip(), (true, Some(Command::BlueprintPut { to: None, record: false })));
         assert_eq!(hand.held, Some(Held::Clip));
     }
 
@@ -2468,7 +2511,11 @@ mod tests {
         hand.press([0.0, 0.0], BuildMode::Normal);
         hand.release([1.0, 1.0]);
         let commands = hand.take_slot(Tool::Upgrade, 4);
-        assert_eq!(commands, vec![Command::BlueprintPut { to: None }], "the upgrade planner asks for nothing");
+        assert_eq!(
+            commands,
+            vec![Command::BlueprintPut { to: None, record: false }],
+            "the upgrade planner asks for nothing"
+        );
         assert_eq!((hand.slot, hand.held), (4, Some(Held::Tool(Tool::Upgrade))));
     }
 
@@ -2568,7 +2615,7 @@ mod tests {
             command_line(&Command::BlueprintLook { slot: -1 }).unwrap(),
             "area: look at the blueprint in slot -1"
         );
-        assert!(command_line(&Command::BlueprintPut { to: None }).unwrap().contains("library"));
+        assert!(command_line(&Command::BlueprintPut { to: None, record: false }).unwrap().contains("library"));
         let down = Command::Upgrade { slot: 3, area: [0.0; 4], cancel: false, down: true };
         assert!(command_line(&down).unwrap().starts_with("area: downgrade from the planner in slot 3"));
         let cancel = Command::Upgrade { slot: 0, area: [0.0; 4], cancel: true, down: false };
@@ -2691,6 +2738,61 @@ mod tests {
         assert!(!draws_boxes(Tool::Deconstruct, -1), "a copy or a book's page may have filters too");
         assert!(draws_boxes(Tool::Copy, 3), "the copy and blueprint tools are not planners");
         assert!(draws_boxes(Tool::Blueprint, 3));
+    }
+
+    #[test]
+    fn a_copy_of_a_record_is_not_kept_and_letting_go_of_it_clears_it() {
+        let mut hand = AreaHand::default();
+        assert_eq!(hand.begin_record(), None);
+        assert_eq!((hand.slot, hand.keep, hand.record), (-1, false, true));
+        assert!(hand.holds_library());
+        assert_eq!(hand.put_away(), Some(Command::BlueprintPut { to: None, record: false }));
+        assert_eq!((hand.held, hand.keep, hand.record), (None, false, false));
+        assert!(!hand.holds_library());
+    }
+
+    #[test]
+    fn a_copy_of_a_record_goes_into_an_empty_slot_as_a_copy_and_a_swap_keeps_the_players_own() {
+        let mut hand = AreaHand::default();
+        hand.begin_record();
+        assert_eq!(hand.put_into(5, true), Command::BlueprintPut { to: Some(5), record: true });
+        assert_eq!((hand.held, hand.slot), (None, 0));
+        hand.begin_record();
+        assert_eq!(hand.put_into(6, false), Command::BlueprintPut { to: Some(6), record: true });
+        assert_eq!((hand.keep, hand.record), (true, false), "what came out of the slot is the player's own");
+        assert!(hand.holds_library());
+    }
+
+    #[test]
+    fn a_kept_blueprint_goes_into_a_slot_without_the_record_flag() {
+        let mut hand = AreaHand::default();
+        hand.begin_copy();
+        assert_eq!(hand.put_into(3, true), Command::BlueprintPut { to: Some(3), record: false });
+    }
+
+    #[test]
+    fn a_refused_copy_of_the_library_is_kept_whichever_of_its_two_answers_comes_first() {
+        let mut clip_first = AreaHand::default();
+        clip_first.begin_record();
+        clip_first.answer(held_clip(-1, HeldPage::Blueprint, false));
+        clip_first.library_kept();
+        let mut refusal_first = AreaHand::default();
+        refusal_first.begin_record();
+        refusal_first.library_kept();
+        refusal_first.answer(held_clip(-1, HeldPage::Blueprint, false));
+        for hand in [&clip_first, &refusal_first] {
+            assert_eq!((hand.held, hand.slot, hand.keep, hand.record), (Some(Held::Blueprint), -1, true, false));
+            assert!(hand.print.is_some(), "the kept blueprint is held");
+        }
+    }
+
+    #[test]
+    fn a_record_that_cannot_be_read_is_let_go_by_its_clip_whichever_comes_first() {
+        let mut hand = AreaHand::default();
+        hand.begin_record();
+        hand.answer(held_clip(-1, HeldPage::Gone, false));
+        assert_eq!((hand.held, hand.slot), (None, 0), "the hand is empty");
+        assert!(!hand.holds_library());
     }
 
     /// The clip the bridge sends for what the hand holds from `slot` (`b`), with `book` for a book's stack (`bk`). A
@@ -2819,7 +2921,7 @@ mod tests {
         hand.begin_copy();
         hand.answer(held_clip(-1, HeldPage::Empty, true));
         assert!(hand.book);
-        assert_eq!(hand.put_away(), Some(Command::BlueprintPut { to: None }));
+        assert_eq!(hand.put_away(), Some(Command::BlueprintPut { to: None, record: false }));
         assert!(!hand.book && hand.held.is_none());
     }
 }

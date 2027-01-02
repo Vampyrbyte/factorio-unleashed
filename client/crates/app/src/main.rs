@@ -4702,6 +4702,14 @@ impl App {
             self.blueprint_request(ok.slot);
             return;
         }
+        // A copy of a library record refused for the kept blueprint of the library stack: that blueprint is still there,
+        // and its clip (for the hand) may come before or after this. Nothing is forgotten then.
+        if ok.refused && book_window::is_shelf(ok.slot) {
+            if let Some(game) = self.game.as_mut() {
+                game.area.library_kept();
+            }
+            return;
+        }
         if let Some(mut open) = self.blueprint.take() {
             let outcome = open.ok(&ok);
             self.blueprint_outcome(open, outcome, true);
@@ -5397,6 +5405,22 @@ impl App {
         self.blueprint_send(command);
     }
 
+    /// A take out of a shelf or a book of the library (see `book_window::Outcome::Take`): a copy to the hand holds the
+    /// library stack as a record's copy (`begin_record`), and a copy to the inventory (`One`) needs nothing held. The
+    /// take has a request number of its own, and the window's `book_ask` stays as it is, so that an answer still on its
+    /// way for a tab or a book is kept. The library's answers are the blueprint's (see `blueprint_answer`).
+    fn library_take(&mut self, slot: i32, path: Vec<u32>, how: BookTake) {
+        if how == BookTake::Hand {
+            self.hand_home();
+            let put = self.game.as_mut().and_then(|g| g.area.begin_record());
+            if let Some(put) = put {
+                self.blueprint_send(put);
+            }
+        }
+        let q = self.next_request();
+        self.blueprint_send(Command::BookTake { q, slot, path, how });
+    }
+
     /// Shows the book window: the character's window and a chest's close first, as the planner's does, unless the book
     /// comes back from one of its pages (then the character's window waits for the book). The other windows go.
     fn book_show(&mut self, open: book_window::Open) {
@@ -5948,27 +5972,28 @@ impl App {
         }
     }
 
-    /// A left click on an empty main slot with a kept library stack in the hand puts the stack there (`BlueprintPut` with
-    /// `to`) and empties the hand. On a slot with another blueprint, planner or book the two change places, and the
-    /// answer's clip says what the hand holds then. True when the click was one of these.
+    /// A left click on an empty main slot with a kept library stack, or a copy of a record, in the hand puts the stack
+    /// there (`BlueprintPut` with `to`, and `rec` for a copy) and empties the hand. On a slot with another blueprint,
+    /// planner or book the two change places, and the answer's clip says what the hand holds then. True when the click
+    /// was one of these.
     fn library_to_slot(&mut self, slot: u32) -> bool {
         let empty = self.game.as_ref().is_some_and(|g| {
             (slot as usize).checked_sub(1).and_then(|i| g.world.main_slots.get(i)).is_some_and(Option::is_none)
         });
         let swap = self.main_planner_kind(slot).is_some();
         let Some(game) = self.game.as_mut() else { return false };
-        if !(empty || swap) || !game.area.keep || game.area.slot != -1 || game.area.held.is_none() {
+        if !(empty || swap) || !game.area.holds_library() {
             return false;
         }
-        if swap {
-            self.blueprint_send(Command::BlueprintPut { to: Some(slot) });
-            return true;
+        let put = game.area.put_into(slot, empty);
+        if empty {
+            game.hand.clear();
+            game.cancel_hand_wait();
         }
-        game.area.forget();
-        game.hand.clear();
-        game.cancel_hand_wait();
-        self.blueprint_send(Command::BlueprintPut { to: Some(slot) });
-        self.book_put_sent();
+        self.blueprint_send(put);
+        if empty {
+            self.book_put_sent();
+        }
         true
     }
 
@@ -5992,6 +6017,14 @@ impl App {
                     self.book_command(&open, &BookOutcome::Put { place: 0, from: n as i32 });
                 }
                 self.book = Some(open);
+            }
+            BookOutcome::Take(page, how) if open.in_library() => {
+                self.library_take(open.slot, page, how);
+                self.book = Some(open);
+            }
+            BookOutcome::LetGo => {
+                self.book = Some(open);
+                self.book_put_away();
             }
             BookOutcome::Take(page, how) => {
                 // A page to the hand: the hand's item goes home, and the library stack is held as a copy, which the answer

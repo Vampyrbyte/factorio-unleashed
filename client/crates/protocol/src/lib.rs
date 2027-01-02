@@ -471,9 +471,11 @@ pub enum Command {
         slot: i32,
     },
     /// The hand lets go of the library stack (`bp_put`): a kept blueprint goes to the main inventory, else it is
-    /// cleared. With `to`, a kept one goes into that main slot instead when it is empty.
+    /// cleared. With `to`, a kept one goes into that main slot instead when it is empty. `record` says the stack is a
+    /// copy of a library record (`rec`), which goes into `to` as a copy does; without `to` it changes nothing.
     BlueprintPut {
         to: Option<u32>,
+        record: bool,
     },
     /// Copy `area` into a new blueprint in the library stack (`copy` with `bp`, `to` -1 and `new`), kept in the
     /// inventory later when `keep`. `area` as for `Copy`.
@@ -1565,10 +1567,13 @@ fn command_json(c: &Command) -> Vec<Value> {
             json!({"t": "decon", "i": slot, "x1": x1, "y1": y1, "x2": x2, "y2": y2, "cancel": u8::from(*cancel)})
         }
         Command::BlueprintLook { slot } => json!({"t": "bp_look", "i": slot}),
-        Command::BlueprintPut { to } => {
+        Command::BlueprintPut { to, record } => {
             let mut m = json!({"t": "bp_put"});
             if let Some(to) = to {
                 m["to"] = json!(to);
+            }
+            if *record {
+                m["rec"] = json!(1);
             }
             m
         }
@@ -1974,7 +1979,7 @@ mod tests {
     fn the_blueprint_commands_say_their_slots_and_areas() {
         assert_eq!(command_json(&Command::BlueprintLook { slot: 3 }), [json!({"t": "bp_look", "i": 3})]);
         assert_eq!(command_json(&Command::BlueprintLook { slot: -1 }), [json!({"t": "bp_look", "i": -1})]);
-        assert_eq!(command_json(&Command::BlueprintPut { to: None }), [json!({"t": "bp_put"})]);
+        assert_eq!(command_json(&Command::BlueprintPut { to: None, record: false }), [json!({"t": "bp_put"})]);
         let new = Command::BlueprintNew { area: [1.0, 2.0, 3.0, 4.0], keep: false };
         assert_eq!(
             command_json(&new),
@@ -2922,8 +2927,20 @@ mod tests {
 
     #[test]
     fn blueprint_put_says_its_main_slot_only_when_it_has_one() {
-        assert_eq!(command_json(&Command::BlueprintPut { to: None }), [json!({"t": "bp_put"})]);
-        assert_eq!(command_json(&Command::BlueprintPut { to: Some(6) }), [json!({"t": "bp_put", "to": 6})]);
+        assert_eq!(command_json(&Command::BlueprintPut { to: None, record: false }), [json!({"t": "bp_put"})]);
+        assert_eq!(
+            command_json(&Command::BlueprintPut { to: Some(6), record: false }),
+            [json!({"t": "bp_put", "to": 6})]
+        );
+    }
+
+    #[test]
+    fn blueprint_put_says_a_copy_of_a_record_only_when_it_is_one() {
+        assert_eq!(command_json(&Command::BlueprintPut { to: None, record: true }), [json!({"t": "bp_put", "rec": 1})]);
+        assert_eq!(
+            command_json(&Command::BlueprintPut { to: Some(6), record: true }),
+            [json!({"t": "bp_put", "to": 6, "rec": 1})]
+        );
     }
 
     #[test]
