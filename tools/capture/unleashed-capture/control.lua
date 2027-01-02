@@ -2262,6 +2262,31 @@ local function grid_items(e, list, missing)
   end
 end
 
+-- The armour the character wears for a setup, in place of what it wore: `armour` is {"item": NAME, "grid": LIST}, or nil
+-- for none. What can't be put on is added to `missing`.
+local function wear_armour(character, armour, missing)
+  local worn = character.get_inventory(defines.inventory.character_armor)
+  worn.clear()
+  storage.armour_on = type(armour) == "table" or nil
+  if not storage.armour_on then return end
+  local name = tostring(armour.item)
+  local ok, got = pcall(worn.insert, { name = name })
+  if not ok or got ~= 1 then
+    missing[#missing + 1] = "armour " .. name
+    return
+  end
+  grid_items(character, armour.grid or {}, missing)
+  pcall(function() character.allow_dispatching_robots = true end)
+  pcall(function() character.grid.inhibit_movement_bonus = false end)
+end
+
+-- The switches of the character's worn armour: {"robots": 0 or 1, "movement": 0 or 1}. Nil without an armour's grid.
+local function armour_switches(character)
+  local ok, grid = pcall(function() return character.grid end)
+  if not (ok and grid) then return nil end
+  return { robots = character.allow_dispatching_robots and 1 or 0, movement = grid.inhibit_movement_bonus and 0 or 1 }
+end
+
 -- A place entity's settings for an inserter, loader, splitter or pump, as its entry gives them (a ghost has none
 -- set): the filter mode and "use_filters" (an inserter or loader), the splitter's filter and priorities, and the pump's
 -- fluid filter. Each the entity refuses is added to `missing`.
@@ -2554,6 +2579,8 @@ end
 -- A setup without a character (an earlier case died) is refused: its respawn is asked for (ticks_to_respawn 1),
 -- and the reply says to run the case again.
 -- "plans": [PLAN, ...] puts blueprints, planners and books into the main inventory after the items (see write_plan).
+-- "armour": {"item": NAME, "grid": [[NAME, X, Y], ...]} puts an armour on the character, with its equipment; the next
+-- setup without one takes it off again. Both switches (personal roboports, exoskeletons) start on.
 -- look.py adds X and Y from the case's `at`.
 local function play_setup(msg)
   storage.blasts = nil -- an earlier case's explosives that are still to come
@@ -2630,6 +2657,9 @@ local function play_setup(msg)
         missing[#missing + 1] = "quickbar " .. name
       end
     end
+  end
+  if type(msg.armour) == "table" or storage.armour_on then
+    wear_armour(player.character, msg.armour, missing)
   end
   if type(msg.guns) == "table" then
     set_guns(player, msg.guns, missing)
@@ -3056,6 +3086,7 @@ local function state(msg)
     machine_grid = machine_grid, machine_requests = machine_requests,
     character = unit, quickbar = quickbar, quickbar_pages = quickbar_pages, trash = trash, slots = slots,
     filters = filters, plans = plans, queue = queue_state(character), chest_slots = chest_slots, chest_bar = chest_bar,
+    switches = character and armour_switches(character) or nil,
     -- Where the character stands, in tiles from the tile's corner (its spot after `goto` is 0, 0). Nil without one.
     stands = character and { dx = round256(character.position.x - cx), dy = round256(character.position.y - cy) } or nil,
   }

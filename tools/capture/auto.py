@@ -13,6 +13,8 @@ the ones named):
   3. the client runs hidden, playing the case's `auto` script (`--input-script`), with the mouse
      positions in tiles from `at`;
   4. the state is read again (after), and the case is judged against its `expect`.
+A case with `"window": "1280x720"` is played in a window of that size, at most 1280x720 (without it the client's is
+800x600, which is too narrow for the shortcut bar).
 A case with `"needs": "quality"` is skipped (SKIP, status "skipped") when the quality mod isn't active in the instance.
 
 Each case goes to OUT/<case>/ (script.json, client.log, state.json); the verdicts go to OUT/results.json.
@@ -254,6 +256,10 @@ def judge(case, before, after, log_text):
     if "quickbar_pages" in expect and after.get("quickbar_pages") != expect["quickbar_pages"]:
         reasons.append(f"quickbar_pages: {after.get('quickbar_pages')}, expected {expect['quickbar_pages']}")
 
+    # The switches of the worn armour after the script: {"robots": 0 or 1, "movement": 0 or 1}.
+    if "switches" in expect and after.get("switches") != expect["switches"]:
+        reasons.append(f"switches: {after.get('switches')}, expected {expect['switches']}")
+
     # The character's trash after the script: the whole content by name ({} when empty; a zero count is no item).
     if "trash" in expect:
         got = {k: v for k, v in (after.get("trash") or {}).items() if v}
@@ -479,6 +485,8 @@ def run_case(args, case, folder):
         "--zoom", str(args.zoom), "--input-script", str(script.resolve()),
         "--exit-after", str(args.client_timeout),
     ]
+    if case.get("window"):
+        cmd += ["--window-size", case["window"]]
     capture.log("client: " + " ".join(map(str, cmd)))
     with open(folder / "client.log", "w") as client_log:
         proc = subprocess.Popen(cmd, stdout=client_log, stderr=subprocess.STDOUT, start_new_session=True)
@@ -821,6 +829,10 @@ def self_test():
     assert judge(pages, reply(), dict(reply(), quickbar_pages=[1, 2]), started) == [
         "quickbar_pages: [1, 2], expected [2, 1]"]
     assert judge(pages, reply(), reply(), started) == ["quickbar_pages: None, expected [2, 1]"]
+    switches = {"expect": {"switches": {"robots": 0, "movement": 1}}}
+    assert judge(switches, reply(), dict(reply(), switches={"robots": 0, "movement": 1}), started) == []
+    assert len(judge(switches, reply(), dict(reply(), switches={"robots": 1, "movement": 1}), started)) == 1
+    assert len(judge(switches, reply(), reply(), started)) == 1
     # The trash is the whole content by name: a zero count is no item, and an empty trash is {} (or []).
     trash_want = {"expect": {"trash": {"iron-plate": 120}}}
     assert judge(trash_want, reply(), dict(reply(), trash={"iron-plate": 120}), started) == []
